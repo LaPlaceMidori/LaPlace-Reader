@@ -1,0 +1,73 @@
+# ==============================================================================
+# LaPlace Reader — Unified .gitignore (macOS SwiftUI + Android Compose)
+# ==============================================================================
+
+# --- OS & Editor Metadata ---
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+*.swp
+*~
+.vscode/
+.idea/
+*.iml
+
+# --- Secrets, Signing Keystores & Local Credentials ---
+.env
+.env.*
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+*.mobileprovision
+secrets.*
+keystore.properties
+
+# --- User Books, Databases & Runtime Data ---
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.epub
+*.pdf
+*.mobi
+*.azw3
+*.cbz
+*.fb2
+
+# --- Build Outputs ---
+Build/
+build/
+**/build/
+*.apk
+*.aab
+*.dmg
+*.app/
+
+# --- Apple / SwiftPM / Xcode ---
+.build/
+.swiftpm/
+Package.resolved
+DerivedData/
+xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.dSYM
+*.dSYM.zip
+
+# --- Android / Gradle ---
+local.properties
+.gradle/
+.kotlin/
+.cxx/
+captures/
+*.ap_
+*.dex
+*.class
+*.log
+lint-results*.html
+lint-results*.xml

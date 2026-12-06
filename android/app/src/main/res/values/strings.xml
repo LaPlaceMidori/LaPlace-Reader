@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LaPlace Reader</string>
+
+    <!-- 底部 / 侧边导航标签 -->
+    <string name="nav_bookshelf">书架</string>
+    <string name="nav_notes">笔记</string>
+    <string name="nav_statistics">统计</string>
+    <string name="nav_ai">AI 助手</string>
+    <string name="nav_settings">设置</string>
+
+    <!-- 通用操作 -->
+    <string name="action_confirm">确定</string>
+    <string name="action_cancel">取消</string>
+    <string name="action_save">保存</string>
+    <string name="action_delete">删除</string>
+    <string name="action_edit">编辑</string>
+    <string name="action_close">关闭</string>
+    <string name="action_back">返回</string>
+    <string name="action_search">搜索</string>
+    <string name="action_share">分享</string>
+    <string name="action_import">导入</string>
+    <string name="action_export">导出</string>
+    <string name="action_retry">重试</string>
+    <string name="action_more">更多操作</string>
+    <string name="action_select_all">全选</string>
+    <string name="action_done">完成</string>
+
+    <!-- 书架 -->
+    <string name="bookshelf_continue_reading">继续阅读</string>
+    <string name="bookshelf_start_reading">开始阅读</string>
+    <string name="bookshelf_import_book">导入书籍</string>
+    <string name="bookshelf_empty_title">书架空空如也</string>
+    <string name="bookshelf_unknown_author">未知作者</string>
+    <string name="bookshelf_ungrouped">未分组</string>
+    <string name="bookshelf_rename_group">重命名分组</string>
+    <string name="bookshelf_delete_group">删除分组</string>
+    <string name="bookshelf_book_detail">书籍详情</string>
+    <string name="bookshelf_export_notes">导出笔记</string>
+    <string name="bookshelf_delete_book">删除书籍</string>
+
+    <!-- 阅读器 -->
+    <string name="reader_toc">目录</string>
+    <string name="reader_style">排版与主题</string>
+    <string name="reader_tts">语音朗读</string>
+    <string name="reader_bookmark">书签</string>
+    <string name="reader_search">书内搜索</string>
+    <string name="reader_ai">AI 伴读</string>
+</resources>

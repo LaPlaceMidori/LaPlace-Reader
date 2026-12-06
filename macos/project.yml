@@ -1,0 +1,165 @@
+name: LaPlaceReader
+options:
+  bundleIdPrefix: com.laplacereader
+  deploymentTarget:
+    macOS: "26.0"
+  defaultConfig: Release
+  developmentLanguage: zh-Hans
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+packages:
+  LaPlaceUI:
+    path: ../../LaPlace-DesignSystem/apple
+
+settings:
+  base:
+    MACOSX_DEPLOYMENT_TARGET: "26.0"
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    DEAD_CODE_STRIPPING: YES
+
+targets:
+  LaPlaceCore:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/LaPlaceCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.laplacereader.core
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+        INSTALL_PATH: "@rpath"
+        DYLIB_INSTALL_NAME_BASE: "@rpath"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@loader_path/Frameworks"
+    dependencies:
+      - sdk: libsqlite3.tbd
+      - sdk: Security.framework
+
+  LaPlaceEngine:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/LaPlaceEngine
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.laplacereader.engine
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+        INSTALL_PATH: "@rpath"
+        DYLIB_INSTALL_NAME_BASE: "@rpath"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@loader_path/Frameworks"
+    dependencies:
+      - target: LaPlaceCore
+        embed: false
+      - sdk: libz.tbd
+      - sdk: PDFKit.framework
+      - sdk: AppKit.framework
+
+  LaPlaceServices:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/LaPlaceServices
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.laplacereader.services
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+        INSTALL_PATH: "@rpath"
+        DYLIB_INSTALL_NAME_BASE: "@rpath"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@loader_path/Frameworks"
+    dependencies:
+      - target: LaPlaceCore
+        embed: false
+      - target: LaPlaceEngine
+        embed: false
+      - sdk: AVFoundation.framework
+      - sdk: MediaPlayer.framework
+      - sdk: Security.framework
+
+  LaPlaceReader:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/LaPlaceApp
+      - path: Resources
+        excludes:
+          - Info.plist
+          - LaPlaceReader.entitlements
+          - IconGen/**
+    settings:
+      base:
+        PRODUCT_NAME: "LaPlace Reader"
+        PRODUCT_BUNDLE_IDENTIFIER: com.laplacereader.app
+        INFOPLIST_FILE: Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/LaPlaceReader.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        COMBINE_HIDPI_IMAGES: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+    dependencies:
+      - target: LaPlaceCore
+        embed: true
+      - target: LaPlaceEngine
+        embed: true
+      - target: LaPlaceServices
+        embed: true
+      - package: LaPlaceUI
+      - sdk: SwiftUI.framework
+      - sdk: AppKit.framework
+      - sdk: PDFKit.framework
+      - sdk: Charts.framework
+      - sdk: UniformTypeIdentifiers.framework
+
+  LaPlaceTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/LaPlaceTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.laplacereader.tests
+        GENERATE_INFOPLIST_FILE: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@loader_path/../Frameworks"
+    dependencies:
+      - target: LaPlaceCore
+      - target: LaPlaceEngine
+      - target: LaPlaceServices
+      - sdk: libsqlite3.tbd
+
+schemes:
+  LaPlaceReader:
+    build:
+      targets:
+        LaPlaceReader: all
+        LaPlaceTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - LaPlaceTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

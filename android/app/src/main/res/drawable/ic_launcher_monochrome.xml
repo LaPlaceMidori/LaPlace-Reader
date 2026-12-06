@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Top center lotus petal -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54.0,26.0 C57.2,30.2 58.0,35.6 54.0,41.2 C50.0,35.6 50.8,30.2 54.0,26.0 Z" />
+
+    <!-- Top left lotus petal -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M41.8,33.2 C46.4,32.4 50.6,35.0 52.2,40.4 C46.8,40.2 42.8,37.8 41.8,33.2 Z" />
+
+    <!-- Top right lotus petal -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M66.2,33.2 C61.6,32.4 57.4,35.0 55.8,40.4 C61.2,40.2 65.2,37.8 66.2,33.2 Z" />
+
+    <!-- Open layered book (left page) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M31.0,45.8 C39.5,44.2 47.2,46.2 53.0,51.6 L53.0,73.5 C46.8,68.4 38.6,66.4 28.5,67.8 L31.0,45.8 Z" />
+
+    <!-- Open layered book (right curved page) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M55.0,51.6 C60.8,46.2 69.2,43.8 77.6,39.0 L79.5,67.8 C69.4,66.4 61.2,68.4 55.0,73.5 L55.0,51.6 Z" />
+
+    <!-- Subtle lower page arc beneath open book -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M29.8,71.8 C39.2,69.6 47.5,71.4 54.0,76.6 C60.5,71.4 68.8,69.6 78.2,71.8"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.4" />
+
+</vector>

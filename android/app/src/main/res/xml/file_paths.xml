@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path
+        name="laplace_root"
+        path="laplace/" />
+    <files-path
+        name="laplace_books"
+        path="laplace/files/" />
+    <files-path
+        name="laplace_backups"
+        path="laplace/backups/" />
+    <files-path
+        name="laplace_logs"
+        path="laplace/logs/" />
+    <cache-path
+        name="laplace_cache"
+        path="laplace/" />
+    <cache-path
+        name="shared_exports"
+        path="." />
+</paths>
