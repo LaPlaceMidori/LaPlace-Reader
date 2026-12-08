@@ -119,7 +119,9 @@ object WebDAVRedirectPolicy {
     ): Request? {
         val trimmedLocation = locationHeader.trim()
         if (trimmedLocation.isEmpty()) return null
-        val resolvedUrl = originalRequest.url.resolve(trimmedLocation) ?: return null
+        val resolvedUrl = originalRequest.url.resolve(trimmedLocation)
+            ?: originalRequest.url.resolve(trimmedLocation.replace(" ", "%20"))
+            ?: return null
         val scheme = resolvedUrl.scheme.lowercase(Locale.ROOT)
         if (scheme != "http" && scheme != "https") return null
 
@@ -136,8 +138,12 @@ object WebDAVRedirectPolicy {
         for (i in 0 until headers.size) {
             val name = headers.name(i)
             val value = headers.value(i)
-            if (!sameOrigin && name.equals("Authorization", ignoreCase = true)) {
-                // 关键安全边界：跨源跳转必须剥离认证凭据
+            if (!sameOrigin && (
+                    name.equals("Authorization", ignoreCase = true) ||
+                        name.equals("Cookie", ignoreCase = true)
+                    )
+            ) {
+                // 关键安全边界：跨源跳转必须剥离认证凭据与 Cookie
                 continue
             }
             if (name.equals("Host", ignoreCase = true)) {
@@ -212,7 +218,10 @@ class WebDAVClient(
     )
 
     override suspend fun testConnection() {
-        readProps("")
+        val lookup = readProps("")
+        if (lookup is WebDAVPropsLookupResult.NotFound) {
+            throw WebDAVError.NotFound(safeLogUrl(baseUrl))
+        }
     }
 
     override suspend fun readProps(remotePath: String): WebDAVPropsLookupResult {
@@ -277,15 +286,42 @@ class WebDAVClient(
         val normalized = normalizeRemotePath(remotePath)
         if (normalized.isEmpty()) return
 
+        if (directoryExists(normalized)) {
+            return
+        }
+
         if (recursive) {
             val parts = normalized.split('/').filter { it.isNotEmpty() }
             var current = ""
             for (part in parts) {
                 current = if (current.isEmpty()) part else "$current/$part"
+                if (current != normalized && directoryExists(current)) {
+                    continue
+                }
                 mkcolSingle(current)
             }
         } else {
             mkcolSingle(normalized)
+        }
+    }
+
+    private suspend fun directoryExists(normalizedPath: String, tryWithoutTrailingSlash: Boolean = false): Boolean {
+        return try {
+            val withSlash = readProps("$normalizedPath/")
+            if (withSlash is WebDAVPropsLookupResult.Found && withSlash.resource.isDirectory) {
+                true
+            } else if (!tryWithoutTrailingSlash && withSlash is WebDAVPropsLookupResult.NotFound) {
+                false
+            } else {
+                val withoutSlash = readProps(normalizedPath)
+                withoutSlash is WebDAVPropsLookupResult.Found && withoutSlash.resource.isDirectory
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (auth: WebDAVError.Unauthorized) {
+            throw auth
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -295,11 +331,28 @@ class WebDAVClient(
             .method("MKCOL", null)
             .build()
 
-        executeWithRedirects(request) { response ->
-            if (response.code in ACCEPTABLE_MKCOL_CODES) {
-                return@executeWithRedirects
+        val ambiguousFailure = executeWithRedirects(request) { response ->
+            when (response.code) {
+                in ACCEPTABLE_MKCOL_CODES -> null
+                301, 403, 409 -> response.code to response.message.ifBlank { "HTTP ${response.code}" }
+                else -> {
+                    validateStatus(response, remotePath, ACCEPTABLE_MKCOL_CODES)
+                    null
+                }
             }
-            validateStatus(response, remotePath, ACCEPTABLE_MKCOL_CODES)
+        }
+
+        if (ambiguousFailure != null) {
+            // Some WebDAV servers (e.g. Jianguoyun/Nextcloud/AList) return 301/403/409
+            // when creating an already-existing directory; verify via PROPFIND before failing.
+            if (directoryExists(remotePath, tryWithoutTrailingSlash = true)) {
+                return
+            }
+            val (statusCode, reason) = ambiguousFailure
+            if (statusCode == 403) {
+                throw WebDAVError.Unauthorized
+            }
+            throw WebDAVError.HttpError(statusCode, reason)
         }
     }
 
@@ -357,28 +410,38 @@ class WebDAVClient(
             }
             val tempFile = File(parentDir, ".${localFile.name}.${UUID.randomUUID()}.part")
             try {
-                val inputStream = response.body?.byteStream()
+                val body = response.body
+                val expectedLength = body?.contentLength() ?: -1L
+                val inputStream = body?.byteStream()
+                var totalBytes = 0L
                 FileOutputStream(tempFile).use { output ->
                     if (inputStream != null) {
                         inputStream.use { input ->
                             val buffer = ByteArray(STREAM_BUFFER_BYTES)
                             while (true) {
+                                currentCoroutineContext().ensureActive()
                                 val read = input.read(buffer)
                                 if (read < 0) break
                                 if (read > 0) {
                                     output.write(buffer, 0, read)
+                                    totalBytes += read
                                 }
                             }
                         }
                     }
                     output.flush()
                 }
-                if (localFile.exists() && !localFile.delete()) {
-                    tempFile.copyTo(localFile, overwrite = true)
-                    tempFile.delete()
-                } else if (!tempFile.renameTo(localFile)) {
-                    tempFile.copyTo(localFile, overwrite = true)
-                    tempFile.delete()
+                if (expectedLength > 0L && totalBytes < expectedLength) {
+                    throw WebDAVError.NetworkError("下载中断：已接收 $totalBytes / $expectedLength 字节")
+                }
+                if (!tempFile.renameTo(localFile)) {
+                    if (localFile.exists()) {
+                        localFile.delete()
+                    }
+                    if (!tempFile.renameTo(localFile)) {
+                        tempFile.copyTo(localFile, overwrite = true)
+                        tempFile.delete()
+                    }
                 }
             } catch (t: Throwable) {
                 runCatching { tempFile.delete() }
@@ -443,33 +506,7 @@ class WebDAVClient(
     /**
      * 为相对 WebDAV 路径构造逐段百分号编码后的完整 [HttpUrl]，正确处理空格、括号与中文字符。
      */
-    fun buildUrl(remotePath: String): HttpUrl {
-        val trimmedRaw = remotePath.trim()
-        val normalized = normalizeRemotePath(trimmedRaw)
-        val preserveTrailingSlash = trimmedRaw.endsWith("/")
-
-        if (normalized.isEmpty()) {
-            return if (preserveTrailingSlash && !baseUrl.encodedPath.endsWith("/")) {
-                baseUrl.newBuilder().addPathSegment("").build()
-            } else {
-                baseUrl
-            }
-        }
-
-        val builder = baseUrl.newBuilder()
-        val existingSegments = baseUrl.pathSegments
-        if (existingSegments.isNotEmpty() && existingSegments.last().isEmpty()) {
-            builder.removePathSegment(existingSegments.lastIndex)
-        }
-
-        for (segment in normalized.split('/').filter { it.isNotEmpty() }) {
-            builder.addPathSegment(segment)
-        }
-        if (preserveTrailingSlash) {
-            builder.addPathSegment("")
-        }
-        return builder.build()
-    }
+    fun buildUrl(remotePath: String): HttpUrl = Companion.buildUrl(baseUrl, remotePath)
 
     private fun newRequestBuilder(url: HttpUrl): Request.Builder {
         val builder = Request.Builder()
@@ -484,19 +521,33 @@ class WebDAVClient(
 
     private suspend fun <T> executeWithRedirects(
         initialRequest: Request,
-        handler: (Response) -> T
+        handler: suspend (Response) -> T
     ): T = withContext(Dispatchers.IO) {
         var currentRequest = initialRequest
         var hopCount = 0
 
         while (hopCount <= WebDAVRedirectPolicy.MAX_REDIRECTS) {
             currentCoroutineContext().ensureActive()
+            val logUrl = safeLogUrlForLogcat(currentRequest.url)
             val response = try {
                 client.newCall(currentRequest).execute()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
+                runCatching {
+                    android.util.Log.w(
+                        LOG_TAG,
+                        "WebDAV ${currentRequest.method} $logUrl -> ERROR ${t.javaClass.simpleName}: ${t.message}"
+                    )
+                }
                 throw WebDAVError.NetworkError(t.message ?: t.javaClass.simpleName, t)
+            }
+
+            runCatching {
+                android.util.Log.i(
+                    LOG_TAG,
+                    "WebDAV ${currentRequest.method} $logUrl -> HTTP ${response.code}"
+                )
             }
 
             if (response.code in WebDAVRedirectPolicy.REDIRECT_STATUS_CODES) {
@@ -530,13 +581,14 @@ class WebDAVClient(
             throw WebDAVError.Unauthorized
         }
         if (response.code == 404) {
-            throw WebDAVError.NotFound(path)
+            throw WebDAVError.NotFound(safeLogUrl(response.request.url))
         }
         val reason = response.message.ifBlank { "HTTP ${response.code}" }
         throw WebDAVError.HttpError(response.code, reason)
     }
 
     companion object {
+        private const val LOG_TAG = "LaPlaceSync"
         private const val USER_AGENT = "LaPlaceReader/1.0"
         private const val STREAM_BUFFER_BYTES = 64 * 1024
         private val XML_MEDIA_TYPE = "application/xml; charset=utf-8".toMediaType()
@@ -558,6 +610,54 @@ class WebDAVClient(
     <D:displayname/>
   </D:prop>
 </D:propfind>"""
+
+        fun buildUrl(baseUrl: HttpUrl, remotePath: String): HttpUrl {
+            val trimmedRaw = remotePath.trim()
+            val normalized = normalizeRemotePath(trimmedRaw)
+            val preserveTrailingSlash = trimmedRaw.endsWith("/")
+
+            if (normalized.isEmpty()) {
+                return if (preserveTrailingSlash && !baseUrl.encodedPath.endsWith("/")) {
+                    baseUrl.newBuilder().addPathSegment("").build()
+                } else {
+                    baseUrl
+                }
+            }
+
+            val builder = baseUrl.newBuilder()
+            val existingSegments = baseUrl.pathSegments
+            if (existingSegments.isNotEmpty() && existingSegments.last().isEmpty()) {
+                builder.removePathSegment(existingSegments.lastIndex)
+            }
+
+            for (segment in normalized.split('/').filter { it.isNotEmpty() }) {
+                builder.addPathSegment(segment)
+            }
+            if (preserveTrailingSlash) {
+                builder.addPathSegment("")
+            }
+            return builder.build()
+        }
+
+        internal fun safeLogUrl(url: HttpUrl): String =
+            if (url.username.isEmpty() && url.password.isEmpty()) {
+                url.toString()
+            } else {
+                url.newBuilder().username("").password("").build().toString()
+            }
+
+        private fun safeLogUrlForLogcat(url: HttpUrl): String {
+            val sanitized = if (url.username.isEmpty() && url.password.isEmpty()) {
+                url
+            } else {
+                url.newBuilder().username("").password("").build()
+            }
+            return if (sanitized.encodedQuery != null) {
+                sanitized.newBuilder().encodedQuery(null).build().toString() + "?<redacted>"
+            } else {
+                sanitized.toString()
+            }
+        }
 
         internal fun normalizeRemotePath(path: String): String =
             path.trim().trim('/')
@@ -584,6 +684,8 @@ object WebDAVXMLParser {
     private val legacyHttpDateFormatters: List<DateTimeFormatter> = listOf(
         DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US),
         DateTimeFormatter.ofPattern("EEE, d MMM yyyy HH:mm:ss zzz", Locale.US),
+        DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss Z", Locale.US),
+        DateTimeFormatter.ofPattern("EEE, d MMM yyyy HH:mm:ss Z", Locale.US),
         DateTimeFormatter.ofPattern("EEEE, dd-MMM-yy HH:mm:ss zzz", Locale.US)
     )
 
@@ -697,7 +799,8 @@ object WebDAVXMLParser {
             trimmedFull
         }
 
-        val resolvedName = displayName.ifEmpty { relativePath.substringAfterLast('/') }
+        val hrefName = relativePath.substringAfterLast('/')
+        val resolvedName = hrefName.ifEmpty { displayName }
         val lastModifiedMillis = parseHttpDate(lastModifiedStr)
 
         return WebDAVResource(

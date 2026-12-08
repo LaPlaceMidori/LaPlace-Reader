@@ -22,8 +22,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BorderColor
@@ -70,6 +72,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.laplace.ui.patterns.LaPlaceMarkdownContent
 import com.laplacereader.android.designsystem.LaPlaceModalSheet
 import com.laplacereader.android.designsystem.LaPlacePalettes
 import com.laplacereader.android.designsystem.LaPlaceRadius
@@ -667,11 +670,19 @@ fun SelectionContextBar(
                     }
 
                     translationState.translatedText != null -> {
-                        Text(
-                            text = translationState.translatedText,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = tokens.textPrimary
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 360.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            LaPlaceMarkdownContent(
+                                markdown = translationState.translatedText,
+                                textColor = tokens.textPrimary,
+                                selectable = true,
+                                onCopyCode = onCopyTranslatedText
+                            )
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.End

@@ -1,4 +1,5 @@
 import Foundation
+import LaPlaceCore
 
 /// Metadata returned by WebDAV `PROPFIND`.
 public struct WebDAVResource: Sendable, Equatable, Hashable, Codable {
@@ -135,21 +136,23 @@ public final class WebDAVClient: @unchecked Sendable {
         baseURL: URL,
         username: String,
         password: String,
-        sessionFactory: NetworkSessionFactory = NetworkSessionFactory()
+        sessionFactory: NetworkSessionFactory = NetworkSessionFactory(),
+        session: URLSession? = nil
     ) {
         self.baseURL = baseURL
         self.username = username
         self.password = password
         // Disable URLSession automatic redirects so we explicitly control 301/302/307/308,
         // enforce max 5 hops, preserve WebDAV methods/bodies, and strip Authorization cross-origin!
-        self.session = sessionFactory.makeSession(redirectHandler: { _, _, _, _ in nil })
+        self.session = session ?? sessionFactory.makeSession(redirectHandler: { _, _, _, _ in nil })
     }
 
     public init(
         baseURLString: String,
         username: String,
         password: String,
-        sessionFactory: NetworkSessionFactory = NetworkSessionFactory()
+        sessionFactory: NetworkSessionFactory = NetworkSessionFactory(),
+        session: URLSession? = nil
     ) throws {
         let trimmed = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
@@ -161,12 +164,15 @@ public final class WebDAVClient: @unchecked Sendable {
         self.baseURL = url
         self.username = username
         self.password = password
-        self.session = sessionFactory.makeSession(redirectHandler: { _, _, _, _ in nil })
+        self.session = session ?? sessionFactory.makeSession(redirectHandler: { _, _, _, _ in nil })
     }
 
     /// Tests connectivity and credentials using a Depth: 0 `PROPFIND` on the root URL.
     public func testConnection() async throws {
-        _ = try await readProps(remotePath: "")
+        let lookup = try await readProps(remotePath: "")
+        if case .notFound = lookup {
+            throw WebDAVError.notFound(baseURL.absoluteString)
+        }
     }
 
     /// Queries properties of a single remote file or directory (`PROPFIND`, `Depth: 0`).
@@ -249,7 +255,7 @@ public final class WebDAVClient: @unchecked Sendable {
     }
 
     /// Creates a directory (and any missing parent directories) via `MKCOL`.
-    /// Ignores 405 Method Not Allowed / 301 / 409 when directory already exists.
+    /// Accepts 200/201/204/405 and verifies existing directories via `PROPFIND` on 301/403/409.
     public func createDirectory(remotePath: String, recursive: Bool = true) async throws {
         let normalized = normalizeRemotePath(remotePath)
         guard !normalized.isEmpty else { return }
@@ -270,9 +276,26 @@ public final class WebDAVClient: @unchecked Sendable {
         let url = try buildURL(for: remotePath + "/")
         let request = makeRequest(url: url, method: "MKCOL")
         let (_, response) = try await performWithRedirects(request)
-        // 201 Created, 200 OK, 204 No Content, 405 Method Not Allowed (already exists)
+        // 200 OK, 201 Created, 204 No Content, 405 Method Not Allowed (already exists)
         if [200, 201, 204, 405].contains(response.statusCode) {
             return
+        }
+        // Some WebDAV servers return 301/403/409 when MKCOL targets an existing directory.
+        // Confirm existence via PROPFIND before failing.
+        if [301, 403, 409].contains(response.statusCode) {
+            if let lookup = try? await readProps(remotePath: remotePath) {
+                if case .found(let resource) = lookup, resource.isDirectory {
+                    return
+                }
+                if case .notFound = lookup,
+                   case .found(let slashResource) = try? await readProps(remotePath: remotePath + "/"),
+                   slashResource.isDirectory {
+                    return
+                }
+            } else if case .found(let slashResource) = try? await readProps(remotePath: remotePath + "/"),
+                      slashResource.isDirectory {
+                return
+            }
         }
         try validateStatus(response, path: remotePath, acceptable: [200, 201, 204, 405])
     }
@@ -378,21 +401,43 @@ public final class WebDAVClient: @unchecked Sendable {
         return request
     }
 
+    private func sanitizedURLString(for url: URL?) -> String {
+        guard let url else { return "<nil>" }
+        if var comps = URLComponents(url: url, resolvingAgainstBaseURL: true),
+           comps.user != nil || comps.password != nil {
+            comps.user = nil
+            comps.password = nil
+            return comps.string ?? url.path
+        }
+        return url.absoluteString
+    }
+
     private func performWithRedirects(_ initialRequest: URLRequest) async throws -> (Data, HTTPURLResponse) {
         var currentRequest = initialRequest
         var hopCount = 0
 
         while true {
             try Task.checkCancellation()
+            let method = currentRequest.httpMethod ?? "UNKNOWN"
+            let loggedURL = sanitizedURLString(for: currentRequest.url)
+
             let (data, rawResponse): (Data, URLResponse)
             do {
                 (data, rawResponse) = try await session.data(for: currentRequest)
             } catch {
+                AppLogger.warning("WebDAV \(method) \(loggedURL) -> 网络失败：\(error.localizedDescription)", category: "WebDAV")
                 throw WebDAVError.networkError(error.localizedDescription)
             }
 
             guard let httpResponse = rawResponse as? HTTPURLResponse else {
                 throw WebDAVError.invalidResponse
+            }
+
+            let statusCode = httpResponse.statusCode
+            if ["PROPFIND", "GET", "PUT", "MOVE"].contains(method) || statusCode >= 400 {
+                AppLogger.info("WebDAV \(method) \(loggedURL) -> HTTP \(statusCode)", category: "WebDAV")
+            } else {
+                AppLogger.debug("WebDAV \(method) \(loggedURL) -> HTTP \(statusCode)", category: "WebDAV")
             }
 
             if WebDAVRedirectPolicy.redirectStatusCodes.contains(httpResponse.statusCode),
@@ -453,9 +498,11 @@ public enum WebDAVXMLParser {
         var resources: [WebDAVResource] = []
 
         private var inResponse = false
+        private var inPropstat = false
         private var currentElement = ""
         private var currentText = ""
 
+        // Committed response-level values (only from 2xx/omitted-status propstats)
         private var href = ""
         private var displayName = ""
         private var isCollection = false
@@ -463,11 +510,23 @@ public enum WebDAVXMLParser {
         private var lastModifiedString = ""
         private var etag: String?
 
+        // Per-<propstat> staging buffers so 404 Not Found propstats never overwrite valid 200 OK values
+        private var propstatStatus = ""
+        private var propstatDisplayName: String?
+        private var propstatIsCollection = false
+        private var propstatContentLength: Int64?
+        private var propstatLastModifiedString: String?
+        private var propstatEtag: String?
+
         private static let rfc1123Formatters: [DateFormatter] = {
             let formats = [
                 "EEE, dd MMM yyyy HH:mm:ss zzz",
+                "EEE, d MMM yyyy HH:mm:ss zzz",
+                "EEE, dd MMM yyyy HH:mm:ss Z",
+                "EEE, d MMM yyyy HH:mm:ss Z",
                 "EEEE, dd-MMM-yy HH:mm:ss zzz",
-                "EEE MMM d HH:mm:ss yyyy"
+                "EEE MMM d HH:mm:ss yyyy",
+                "EEE MMM  d HH:mm:ss yyyy"
             ]
             return formats.map { fmt in
                 let df = DateFormatter()
@@ -479,7 +538,8 @@ public enum WebDAVXMLParser {
         }()
 
         init(basePath: String) {
-            self.basePath = basePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let decoded = basePath.removingPercentEncoding ?? basePath
+            self.basePath = decoded.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         }
 
         func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
@@ -489,14 +549,19 @@ public enum WebDAVXMLParser {
 
             if local == "response" {
                 inResponse = true
+                inPropstat = false
                 href = ""
                 displayName = ""
                 isCollection = false
                 contentLength = 0
                 lastModifiedString = ""
                 etag = nil
-            } else if inResponse && local == "collection" {
-                isCollection = true
+                resetPropstatBuffers()
+            } else if inResponse && local == "propstat" {
+                inPropstat = true
+                resetPropstatBuffers()
+            } else if inResponse && inPropstat && local == "collection" {
+                propstatIsCollection = true
             }
         }
 
@@ -511,34 +576,91 @@ public enum WebDAVXMLParser {
             let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
 
             if inResponse {
-                switch local {
-                case "href":
-                    href = trimmed
-                case "displayname":
-                    displayName = trimmed
-                case "getcontentlength":
-                    contentLength = Int64(trimmed) ?? 0
-                case "getlastmodified":
-                    lastModifiedString = trimmed
-                case "getetag":
-                    etag = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-                case "response":
-                    finalizeResponse()
-                    inResponse = false
-                default:
-                    break
+                if inPropstat {
+                    switch local {
+                    case "status":
+                        propstatStatus = trimmed
+                    case "displayname":
+                        if !trimmed.isEmpty {
+                            propstatDisplayName = trimmed
+                        }
+                    case "getcontentlength":
+                        if let parsed = Int64(trimmed) {
+                            propstatContentLength = parsed
+                        }
+                    case "getlastmodified":
+                        if !trimmed.isEmpty {
+                            propstatLastModifiedString = trimmed
+                        }
+                    case "getetag":
+                        let withoutWeak = trimmed.hasPrefix("W/") ? String(trimmed.dropFirst(2)) : trimmed
+                        let cleaned = withoutWeak
+                            .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !cleaned.isEmpty {
+                            propstatEtag = cleaned
+                        }
+                    case "propstat":
+                        commitPropstatIfSuccess()
+                        inPropstat = false
+                        resetPropstatBuffers()
+                    default:
+                        break
+                    }
+                } else {
+                    switch local {
+                    case "href":
+                        href = trimmed
+                    case "response":
+                        finalizeResponse()
+                        inResponse = false
+                    default:
+                        break
+                    }
                 }
             }
             currentText = ""
         }
 
+        private func resetPropstatBuffers() {
+            propstatStatus = ""
+            propstatDisplayName = nil
+            propstatIsCollection = false
+            propstatContentLength = nil
+            propstatLastModifiedString = nil
+            propstatEtag = nil
+        }
+
+        private func isSuccessPropstatStatus(_ status: String) -> Bool {
+            let trimmed = status.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return true }
+            let parts = trimmed.split(whereSeparator: { $0.isWhitespace })
+            if parts.count >= 2, let code = Int(parts[1]) {
+                return (200..<300).contains(code)
+            }
+            if let code = Int(trimmed) {
+                return (200..<300).contains(code)
+            }
+            return false
+        }
+
+        private func commitPropstatIfSuccess() {
+            guard isSuccessPropstatStatus(propstatStatus) else { return }
+            if let dn = propstatDisplayName { displayName = dn }
+            if propstatIsCollection { isCollection = true }
+            if let cl = propstatContentLength { contentLength = cl }
+            if let lm = propstatLastModifiedString { lastModifiedString = lm }
+            if let et = propstatEtag { etag = et }
+        }
+
         private func finalizeResponse() {
             // Decode href path (may be absolute URL or server-relative path)
-            var rawPath = href
+            let decodedPath: String
             if let url = URL(string: href), url.scheme != nil {
-                rawPath = url.path
+                decodedPath = url.path
+            } else {
+                decodedPath = href.removingPercentEncoding ?? href
             }
-            let decodedPath = rawPath.removingPercentEncoding ?? rawPath
             let trimmedFull = decodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
             let relativePath: String
@@ -554,12 +676,9 @@ public enum WebDAVXMLParser {
                 relativePath = trimmedFull
             }
 
-            let resolvedName: String
-            if !displayName.isEmpty {
-                resolvedName = displayName
-            } else {
-                resolvedName = (relativePath as NSString).lastPathComponent
-            }
+            // Always derive filename from decoded href lastPathComponent; fallback to displayName only if empty.
+            let hrefName = (relativePath as NSString).lastPathComponent
+            let resolvedName = hrefName.isEmpty ? displayName : hrefName
 
             let parsedDate = parseWebDAVDate(lastModifiedString)
             resources.append(WebDAVResource(

@@ -14,6 +14,96 @@ public enum SyncDirection: String, Codable, CaseIterable, Hashable, Sendable {
     }
 }
 
+public enum SyncConflictChoice: String, Codable, CaseIterable, Hashable, Sendable {
+    case useLocal
+    case useRemote
+    case mergeBoth
+    case cancel
+
+    public var displayName: String {
+        switch self {
+        case .useLocal: return "以本地为准（上传）"
+        case .useRemote: return "以云端为准（下载）"
+        case .mergeBoth: return "智能合并"
+        case .cancel: return "取消"
+        }
+    }
+}
+
+/// External synchronization baseline persisted outside SQLite (e.g. in `SyncPreferences` / UserDefaults).
+public struct SyncBaseline: Codable, Hashable, Sendable {
+    public var lastSyncedRemoteETag: String?
+    public var lastSyncedRemoteModified: Date?
+    public var localDataRevision: Int64
+    public var lastSyncedLocalRevision: Int64
+    public var lastSyncedServerKey: String?
+    public var lastSyncDate: Date?
+
+    public init(
+        lastSyncedRemoteETag: String? = nil,
+        lastSyncedRemoteModified: Date? = nil,
+        localDataRevision: Int64 = 0,
+        lastSyncedLocalRevision: Int64 = 0,
+        lastSyncedServerKey: String? = nil,
+        lastSyncDate: Date? = nil
+    ) {
+        self.lastSyncedRemoteETag = lastSyncedRemoteETag
+        self.lastSyncedRemoteModified = lastSyncedRemoteModified
+        self.localDataRevision = localDataRevision
+        self.lastSyncedLocalRevision = lastSyncedLocalRevision
+        self.lastSyncedServerKey = lastSyncedServerKey
+        self.lastSyncDate = lastSyncDate
+    }
+}
+
+/// Thread-safe external storage for sync baseline state (NEVER stored inside SQLite).
+public protocol SyncBaselineStore: AnyObject, Sendable {
+    func loadBaseline() -> SyncBaseline
+    func saveBaseline(_ baseline: SyncBaseline)
+    @discardableResult
+    func incrementLocalDataRevision() -> Int64
+    func currentLocalDataRevision() -> Int64
+}
+
+/// Default in-memory `SyncBaselineStore` suitable for unit tests and ephemeral coordinators.
+public final class InMemorySyncBaselineStore: SyncBaselineStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var baseline: SyncBaseline
+
+    public init(initial: SyncBaseline = SyncBaseline()) {
+        self.baseline = initial
+    }
+
+    public func loadBaseline() -> SyncBaseline {
+        lock.lock()
+        defer { lock.unlock() }
+        return baseline
+    }
+
+    public func saveBaseline(_ next: SyncBaseline) {
+        lock.lock()
+        defer { lock.unlock() }
+        var merged = next
+        // Preserve monotonic localDataRevision if a user mutation happened concurrently during sync.
+        merged.localDataRevision = max(baseline.localDataRevision, next.localDataRevision)
+        baseline = merged
+    }
+
+    @discardableResult
+    public func incrementLocalDataRevision() -> Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        baseline.localDataRevision += 1
+        return baseline.localDataRevision
+    }
+
+    public func currentLocalDataRevision() -> Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return baseline.localDataRevision
+    }
+}
+
 public enum SyncTrigger: String, Codable, CaseIterable, Hashable, Sendable {
     case manual
     case auto
@@ -73,6 +163,94 @@ public struct WebDAVConfig: Codable, Hashable, Sendable {
 
     public func resolvedPassword(using keychain: KeychainStore = .shared) -> String? {
         try? keychain.getString(forKey: passwordKeyRef)
+    }
+
+    /// Resolves the effective remote base directory relative to `url`.
+    /// - Trims `/` and whitespace from `remoteBasePath`.
+    /// - Returns `""` when empty (allowing `url` itself to be the sync root without forcing `"anx"`).
+    /// - Deduplicates when `url`'s decoded path already equals or ends with `"/<trimmedBase>"`,
+    ///   e.g. `https://host/onedrive/Backup/LaPlace-Reader` + `LaPlace-Reader` -> `""`.
+    public var effectiveRemoteBasePath: String {
+        let trimmedBase = remoteBasePath.trimmingCharacters(in: CharacterSet(charactersIn: "/ \t\r\n"))
+        guard !trimmedBase.isEmpty else { return "" }
+
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawPath: String
+        if let parsed = URL(string: trimmedURL) {
+            rawPath = parsed.path
+        } else if let encoded = trimmedURL.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                  let parsed = URL(string: encoded) {
+            rawPath = parsed.path
+        } else {
+            rawPath = ""
+        }
+
+        let urlPath = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if urlPath == trimmedBase || urlPath.hasSuffix("/\(trimmedBase)") {
+            return ""
+        }
+        return trimmedBase
+    }
+
+    /// Backwards-compatible alias for `effectiveRemoteBasePath`.
+    public var normalizedRemoteBasePath: String {
+        effectiveRemoteBasePath
+    }
+
+    /// Joins `effectiveRemoteBasePath` with a relative path (e.g. `"database.db"`, `"data/file"`).
+    /// When `effectiveRemoteBasePath` is empty, returns the cleaned relative path directly.
+    public func remotePath(_ relativePath: String) -> String {
+        let cleanRelative = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/ \t\r\n"))
+        let base = effectiveRemoteBasePath
+        if base.isEmpty {
+            return cleanRelative
+        }
+        if cleanRelative.isEmpty {
+            return base
+        }
+        return "\(base)/\(cleanRelative)"
+    }
+
+    /// Formats the exact full remote URL string for a relative sync path.
+    public func resolvedURLString(for relativePath: String) -> String {
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty else { return "" }
+
+        var cleanURL = trimmedURL
+        while cleanURL.hasSuffix("/") && !cleanURL.hasSuffix("://") {
+            cleanURL.removeLast()
+        }
+
+        let fullRelative = remotePath(relativePath)
+        if var parsed = URL(string: cleanURL),
+           let scheme = parsed.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           parsed.host != nil {
+            if !fullRelative.isEmpty {
+                for comp in fullRelative.split(separator: "/").map(String.init) {
+                    parsed.appendPathComponent(comp, isDirectory: false)
+                }
+            }
+            return parsed.absoluteString
+        }
+
+        let baseClean = cleanURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !fullRelative.isEmpty else { return baseClean }
+        return "\(baseClean)/\(fullRelative)"
+    }
+
+    /// Exact full remote URL string for the synced database (`https://.../database.db`).
+    public var resolvedDatabaseURLString: String {
+        resolvedURLString(for: "database.db")
+    }
+
+    /// Canonical server identity key used to invalidate stale baselines when switching WebDAV endpoints/accounts/paths.
+    public var serverKey: String {
+        let trimmedURL = url
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(trimmedURL)|\(trimmedUser)|\(effectiveRemoteBasePath)"
     }
 }
 

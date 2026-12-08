@@ -921,8 +921,12 @@ fun BookshelfScreen(
         SyncStatusSheet(
             syncCoordinator = container.syncCoordinator,
             preferences = container.preferences,
+            books = books,
+            storage = container.storage,
             onOpenSyncSettings = onOpenSyncSettings,
-            onDismiss = { showSyncSheet = false }
+            onDismiss = { showSyncSheet = false },
+            secretStore = container.secretStore,
+            onSyncDataUpdated = { container.databaseHelper.notifyChanged() }
         )
     }
 

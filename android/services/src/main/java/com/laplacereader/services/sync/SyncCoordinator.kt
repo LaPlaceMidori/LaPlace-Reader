@@ -4,11 +4,11 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import com.laplacereader.core.config.AppLogger
+import com.laplacereader.core.config.AppPreferences
 import com.laplacereader.core.config.AppStoragePaths
 import com.laplacereader.core.database.AnxReaderMigrationImporter
 import com.laplacereader.core.database.BookRepository
 import com.laplacereader.core.database.LaPlaceDatabaseHelper
-import com.laplacereader.core.database.SyncStateRepository
 import com.laplacereader.core.model.Book
 import com.laplacereader.core.model.BookFormat
 import com.laplacereader.core.model.BookSyncStatus
@@ -31,8 +31,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
+import java.net.URI
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -46,6 +49,9 @@ sealed class SyncError(message: String, cause: Throwable? = null) : Exception(me
     data object AlreadySyncing : SyncError("当前已有同步任务正在进行中。")
     data object EmptyLocalLibraryUploadRejected : SyncError(
         "为保护云端数据已阻止上传：本地书库当前共有 0 本书，请改用“仅下载”从 WebDAV 恢复数据。"
+    )
+    class RemoteDatabaseNotFound(val remoteUrl: String) : SyncError(
+        "云端未找到数据库（HTTP 404）：$remoteUrl。本地当前为 0 本书，请确认服务器地址与目录名是否与另一端一致。"
     )
     data object RemoteDatabaseEmpty : SyncError("云端数据库包含 0 本书，为防止覆盖本地书库已拒绝恢复。")
     class ConflictRequiresDecision(
@@ -75,18 +81,164 @@ data class SyncOutcome(
 )
 
 /**
+ * WebDAV 连接测试详细结果，指示目标同步路径下是否已检测到云端数据库。
+ */
+data class TestConnectionResult(
+    val databaseExists: Boolean,
+    val resolvedDatabaseUrl: String
+)
+
+/**
+ * 同步冲突双方修改时间摘要。
+ */
+data class SyncConflictInfo(
+    val localModifiedMillis: Long,
+    val remoteModifiedMillis: Long
+)
+
+/**
+ * 独立于 SQLite 之外持久化的同步基线（防止写入 `tb_sync_state` 污染数据库 mtime）。
+ */
+data class SyncBaseline(
+    val lastSyncTimeMillis: Long? = null,
+    val lastSyncedRemoteETag: String? = null,
+    val lastSyncedRemoteModifiedMillis: Long? = null,
+    val localDataRevision: Long = 0L,
+    val lastSyncedLocalRevision: Long = 0L,
+    val lastSyncedServerKey: String? = null
+)
+
+/**
+ * 同步基线读写存储接口（生产环境由 [AppPreferencesSyncBaselineStore] 持久化至 SharedPreferences，
+ * 单元测试可使用 [InMemorySyncBaselineStore] 或默认会话存储）。
+ */
+interface SyncBaselineStore {
+    fun read(): SyncBaseline
+    fun update(transform: (SyncBaseline) -> SyncBaseline): SyncBaseline
+}
+
+class InMemorySyncBaselineStore(
+    initial: SyncBaseline = SyncBaseline()
+) : SyncBaselineStore {
+    private val lock = Any()
+    private var current: SyncBaseline = initial
+
+    override fun read(): SyncBaseline = synchronized(lock) { current }
+
+    override fun update(transform: (SyncBaseline) -> SyncBaseline): SyncBaseline = synchronized(lock) {
+        val next = transform(current)
+        current = next
+        next
+    }
+
+    fun attachTo(dbHelper: LaPlaceDatabaseHelper, listenerKey: String = DEFAULT_LISTENER_KEY) {
+        dbHelper.registerUserMutationListener(listenerKey) {
+            update { it.copy(localDataRevision = it.localDataRevision + 1L) }
+        }
+    }
+
+    companion object {
+        private const val DEFAULT_LISTENER_KEY = "sync.baseline.in_memory"
+    }
+}
+
+class AppPreferencesSyncBaselineStore(
+    private val preferences: AppPreferences
+) : SyncBaselineStore {
+    override fun read(): SyncBaseline {
+        val s = preferences.sync.value
+        return SyncBaseline(
+            lastSyncTimeMillis = s.lastSyncTime,
+            lastSyncedRemoteETag = s.lastSyncedRemoteETag,
+            lastSyncedRemoteModifiedMillis = s.lastSyncedRemoteModifiedMillis,
+            localDataRevision = s.localDataRevision,
+            lastSyncedLocalRevision = s.lastSyncedLocalRevision,
+            lastSyncedServerKey = s.lastSyncedServerKey
+        )
+    }
+
+    override fun update(transform: (SyncBaseline) -> SyncBaseline): SyncBaseline {
+        lateinit var result: SyncBaseline
+        preferences.updateSync { s ->
+            val current = SyncBaseline(
+                lastSyncTimeMillis = s.lastSyncTime,
+                lastSyncedRemoteETag = s.lastSyncedRemoteETag,
+                lastSyncedRemoteModifiedMillis = s.lastSyncedRemoteModifiedMillis,
+                localDataRevision = s.localDataRevision,
+                lastSyncedLocalRevision = s.lastSyncedLocalRevision,
+                lastSyncedServerKey = s.lastSyncedServerKey
+            )
+            val next = transform(current)
+            result = next
+            s.copy(
+                lastSyncTime = next.lastSyncTimeMillis,
+                lastSyncedRemoteETag = next.lastSyncedRemoteETag,
+                lastSyncedRemoteModifiedMillis = next.lastSyncedRemoteModifiedMillis,
+                localDataRevision = next.localDataRevision,
+                lastSyncedLocalRevision = next.lastSyncedLocalRevision,
+                lastSyncedServerKey = next.lastSyncedServerKey
+            )
+        }
+        return result
+    }
+
+    fun attachTo(dbHelper: LaPlaceDatabaseHelper) {
+        dbHelper.registerUserMutationListener(LISTENER_KEY) {
+            update { it.copy(localDataRevision = it.localDataRevision + 1L) }
+        }
+    }
+
+    companion object {
+        private const val LISTENER_KEY = "sync.baseline.app_preferences"
+    }
+}
+
+internal class DatabaseSessionSyncBaselineStore(
+    private val dbHelper: LaPlaceDatabaseHelper,
+    initial: SyncBaseline = SyncBaseline()
+) : SyncBaselineStore {
+    private val lock = Any()
+    private var baseline: SyncBaseline = initial
+    private var observedDbMutationVersion: Long = 0L
+
+    private fun syncRevisionFromDbLocked() {
+        val currentDbVersion = dbHelper.userMutationVersion.value
+        if (currentDbVersion > observedDbMutationVersion) {
+            val delta = currentDbVersion - observedDbMutationVersion
+            observedDbMutationVersion = currentDbVersion
+            baseline = baseline.copy(localDataRevision = baseline.localDataRevision + delta)
+        }
+    }
+
+    override fun read(): SyncBaseline = synchronized(lock) {
+        syncRevisionFromDbLocked()
+        baseline
+    }
+
+    override fun update(transform: (SyncBaseline) -> SyncBaseline): SyncBaseline = synchronized(lock) {
+        syncRevisionFromDbLocked()
+        val next = transform(baseline)
+        baseline = next
+        next
+    }
+}
+
+/**
  * 线程安全的 WebDAV 同步协调器。
  *
  * 完整安全保障：
  * 1. 通过协程 [Mutex] 非阻塞 `tryLock()` 保证同一时间仅有一个同步任务运行，杜绝并发状态竞态。
- * 2. 空库上传防护（[NotesJSONPayload.shouldRejectEmptyLibraryUpload]）：本地有效书籍为 0 时拒绝上传覆盖云端。
- * 3. 原子数据库上传：先 `PUT` 到 `<base>/database.tmp.db` 再 `MOVE` 覆盖 `<base>/database.db`
+ * 2. 外部同步基线（[SyncBaselineStore]）记录远端 ETag/服务器修改时间与本地用户变更版本号，绝不向 SQLite 写入同步状态，
+ *    彻底消除跨设备时钟偏移与 DB mtime 污染导致的误覆盖和乒乓同步。
+ * 3. 空库上传防护（[NotesJSONPayload.shouldRejectEmptyLibraryUpload]）：本地有效书籍为 0 时拒绝上传覆盖云端。
+ * 4. 原子数据库上传：先 `PUT` 到 `<base>/database.tmp.db` 再 `MOVE` 覆盖 `<base>/database.db`
  *    （服务器不支持 `MOVE` 时回退直接 `PUT` 覆盖，绝不先删除远端数据库）。
- * 4. 明确区分 HTTP 404 与网络/鉴权故障，避免网络异常误判为云端空库。
- * 5. 安全数据库下载：强制 `PRAGMA integrity_check` + 有效书籍数量 > 0 + 自动备份 + 原子替换；
+ * 5. 明确区分 HTTP 404 与网络/鉴权故障，避免网络异常误判为云端空库。
+ * 6. 安全数据库下载：强制 `PRAGMA integrity_check` + 有效书籍数量 > 0 + 自动备份 + 原子替换；
  *    数据库下载或校验失败时立即中止，绝不执行任何孤立文件清理。
- * 6. 冲突处理支持 `USE_LOCAL`、`USE_REMOTE`、`MERGE_BOTH`（事务级智能合并后上传）与 `CANCEL`。
- * 7. 支持仅云端省空间管理（[syncStatus]、[releaseLocalBook]、[downloadBookOnDemand]）。
+ * 7. 冲突处理支持 `USE_LOCAL`、`USE_REMOTE`、`MERGE_BOTH`（事务级智能合并后上传）与 `CANCEL`。
+ * 8. 安全孤立文件清理：仅在权威推送（`UPLOAD`/`MERGE_BOTH`）时清理远端孤立文件，仅在下载/合并时清理本地孤立文件。
+ * 9. 支持仅云端省空间管理（[syncStatus]、[releaseLocalBook]、[downloadBookOnDemand]）。
  */
 class SyncCoordinator(
     private val dbHelper: LaPlaceDatabaseHelper,
@@ -94,28 +246,36 @@ class SyncCoordinator(
     private val secretStore: SecretStore = InMemorySecretStore(),
     private val clientFactory: NetworkClientFactory = NetworkClientFactory(),
     initialLastSyncTimeMillis: Long? = null,
+    private val baselineStore: SyncBaselineStore = DatabaseSessionSyncBaselineStore(
+        dbHelper = dbHelper,
+        initial = SyncBaseline(lastSyncTimeMillis = initialLastSyncTimeMillis)
+    ),
     private val transportFactory: ((WebDAVConfig, String) -> WebDAVTransport)? = null
 ) {
     private val bookRepository = BookRepository(dbHelper)
-    private val syncStateRepository = SyncStateRepository(dbHelper)
     private val syncMutex = Mutex()
-
-    @Volatile
-    private var lastSyncTimeMillis: Long? = initialLastSyncTimeMillis
 
     private val activeDownloadingBookIds = ConcurrentHashMap.newKeySet<Long>()
     private val activeUploadingBookIds = ConcurrentHashMap.newKeySet<Long>()
+    private val perBookDownloadLocks = ConcurrentHashMap<Long, Mutex>()
 
-    private val _state = MutableStateFlow(SyncSummary(lastSyncTime = initialLastSyncTimeMillis))
+    private val _state = MutableStateFlow(
+        SyncSummary(lastSyncTime = baselineStore.read().lastSyncTimeMillis ?: initialLastSyncTimeMillis)
+    )
     val state: StateFlow<SyncSummary> = _state.asStateFlow()
 
     private val _status = MutableStateFlow(SyncStatus.IDLE)
     val status: StateFlow<SyncStatus> = _status.asStateFlow()
 
+    private val _pendingConflict = MutableStateFlow<SyncConflictInfo?>(null)
+    val pendingConflict: StateFlow<SyncConflictInfo?> = _pendingConflict.asStateFlow()
+
     fun currentState(): SyncSummary = _state.value
 
+    fun currentBaseline(): SyncBaseline = baselineStore.read()
+
     fun setLastSyncTime(epochMillis: Long?) {
-        lastSyncTimeMillis = epochMillis
+        baselineStore.update { it.copy(lastSyncTimeMillis = epochMillis) }
         val next = _state.value.copy(lastSyncTime = epochMillis)
         _state.value = next
     }
@@ -129,6 +289,54 @@ class SyncCoordinator(
     ) {
         val client = makeTransport(config, passwordOverride)
         client.testConnection()
+    }
+
+    /**
+     * 测试 WebDAV 根目录连通性与鉴权，并探测目标同步路径下是否已存在云端书库数据库（含旧版 Anx 路径兼容）。
+     */
+    suspend fun testConnectionDetailed(
+        config: WebDAVConfig,
+        passwordOverride: String? = null
+    ): TestConnectionResult {
+        val client = makeTransport(config, passwordOverride)
+        client.testConnection()
+
+        val remoteBase = effectiveRemoteBase(config)
+        val primaryDbPath = joinRemotePath(remoteBase, "database.db")
+        val primaryDbUrl = resolveFullRemoteUrl(config, "database.db")
+
+        val primaryLookup = client.readProps(primaryDbPath)
+        if (primaryLookup is WebDAVPropsLookupResult.Found) {
+            return TestConnectionResult(
+                databaseExists = true,
+                resolvedDatabaseUrl = primaryDbUrl
+            )
+        }
+
+        val legacyCandidates = listOf("database7.db", "data/database7.db")
+        for (legacyRel in legacyCandidates) {
+            val legacyPath = joinRemotePath(remoteBase, legacyRel)
+            val legacyLookup = try {
+                client.readProps(legacyPath)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (auth: WebDAVError.Unauthorized) {
+                throw auth
+            } catch (_: Throwable) {
+                null
+            }
+            if (legacyLookup is WebDAVPropsLookupResult.Found) {
+                return TestConnectionResult(
+                    databaseExists = true,
+                    resolvedDatabaseUrl = resolveFullRemoteUrl(config, legacyRel)
+                )
+            }
+        }
+
+        return TestConnectionResult(
+            databaseExists = false,
+            resolvedDatabaseUrl = primaryDbUrl
+        )
     }
 
     /**
@@ -149,6 +357,7 @@ class SyncCoordinator(
         }
 
         try {
+            _pendingConflict.value = null
             updateState(
                 status = SyncStatus.CONNECTING,
                 isSyncing = true,
@@ -157,20 +366,23 @@ class SyncCoordinator(
                 errorMessage = null
             )
 
+            val initialBaseline = baselineStore.read()
+            val syncStartRevision = initialBaseline.localDataRevision
+            val currentServerKey = buildServerKey(config)
+
             val client = makeTransport(config, passwordOverride)
-            val remoteBase = normalizedRemoteBase(config.remoteBasePath)
-            val remoteDBPath = "$remoteBase/database.db"
-            val remoteTmpDBPath = "$remoteBase/database.tmp.db"
-            val legacyRemoteDBPath = "$remoteBase/data/database7.db"
-            val remoteFilesDir = "$remoteBase/data/file"
-            val remoteCoversDir = "$remoteBase/data/cover"
+            val remoteBase = effectiveRemoteBase(config)
+            val remoteDBPath = joinRemotePath(remoteBase, "database.db")
+            val remoteTmpDBPath = joinRemotePath(remoteBase, "database.tmp.db")
+            val legacyRemoteDBPaths = listOf(
+                joinRemotePath(remoteBase, "database7.db"),
+                joinRemotePath(remoteBase, "data/database7.db")
+            )
+            val remoteFilesDir = joinRemotePath(remoteBase, "data/file")
+            val remoteCoversDir = joinRemotePath(remoteBase, "data/cover")
+            val fullDbUrl = resolveFullRemoteUrl(config, "database.db")
 
-            // 确保远端目录层级存在
-            client.createDirectory(remoteBase, recursive = true)
-            client.createDirectory(remoteFilesDir, recursive = true)
-            client.createDirectory(remoteCoversDir, recursive = true)
-
-            // 步骤 1：探测远端数据库属性（严格区分 404 与网络故障）
+            // 步骤 1：探测远端数据库属性（严格区分 404 与网络故障；仅在需要上传时才按需建目录）
             updateState(
                 status = SyncStatus.SYNCING_DATABASE,
                 isSyncing = true,
@@ -180,15 +392,27 @@ class SyncCoordinator(
             var effectiveRemoteDBPath = remoteDBPath
             var remoteLookup = client.readProps(remoteDBPath)
             if (remoteLookup is WebDAVPropsLookupResult.NotFound && direction != SyncDirection.UPLOAD) {
-                val legacyLookup = runCatching { client.readProps(legacyRemoteDBPath) }.getOrNull()
-                if (legacyLookup is WebDAVPropsLookupResult.Found) {
-                    remoteLookup = legacyLookup
-                    effectiveRemoteDBPath = legacyRemoteDBPath
+                for (legacyPath in legacyRemoteDBPaths) {
+                    val legacyLookup = try {
+                        client.readProps(legacyPath)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (auth: WebDAVError.Unauthorized) {
+                        throw auth
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (legacyLookup is WebDAVPropsLookupResult.Found) {
+                        remoteLookup = legacyLookup
+                        effectiveRemoteDBPath = legacyPath
+                        break
+                    }
                 }
             }
 
             val localBookCount = bookRepository.countNonDeleted()
-            val localModified = dbHelper.latestModificationTime()
+            val localModified = dbHelper.latestModificationTime().takeIf { it > 0L }
+                ?: System.currentTimeMillis()
 
             val resolvedDirection: SyncDirection? = when (direction) {
                 SyncDirection.UPLOAD -> {
@@ -201,7 +425,7 @@ class SyncCoordinator(
                 SyncDirection.DOWNLOAD -> {
                     when (remoteLookup) {
                         is WebDAVPropsLookupResult.NotFound ->
-                            throw SyncError.DatabaseDownloadFailed("云端数据库“$remoteDBPath”尚不存在。")
+                            throw SyncError.DatabaseDownloadFailed("云端未找到数据库（HTTP 404）：$fullDbUrl")
                         is WebDAVPropsLookupResult.Found -> SyncDirection.DOWNLOAD
                     }
                 }
@@ -209,42 +433,50 @@ class SyncCoordinator(
                 SyncDirection.BOTH -> {
                     when (val found = remoteLookup) {
                         is WebDAVPropsLookupResult.NotFound -> {
-                            // 远端明确 404 不存在 -> 本地非空时执行首次上传
-                            if (NotesJSONPayload.shouldRejectEmptyLibraryUpload(localBookCount, SyncDirection.UPLOAD)) {
-                                throw SyncError.EmptyLocalLibraryUploadRejected
+                            // 远端明确 404 不存在 -> 本地为 0 本书时报告具体 404 URL，本地非空时执行首次上传
+                            if (localBookCount <= 0) {
+                                throw SyncError.RemoteDatabaseNotFound(fullDbUrl)
                             }
                             SyncDirection.UPLOAD
                         }
 
                         is WebDAVPropsLookupResult.Found -> {
-                            val remoteMod = found.resource.lastModifiedEpochMillis ?: 0L
-                            val deltaMs = abs(localModified - remoteMod)
-                            val lastSync = lastSyncTimeMillis
+                            val remoteRes = found.resource
+                            val remoteMod = remoteRes.lastModifiedEpochMillis ?: 0L
+                            val hasBaseline = (initialBaseline.lastSyncedServerKey == currentServerKey) &&
+                                (!initialBaseline.lastSyncedRemoteETag.isNullOrBlank() ||
+                                    initialBaseline.lastSyncedRemoteModifiedMillis != null)
+
+                            val remoteChanged = isRemoteChanged(
+                                hasBaseline = hasBaseline,
+                                remoteResource = remoteRes,
+                                baseline = initialBaseline
+                            )
+                            val localChanged = if (hasBaseline) {
+                                syncStartRevision > initialBaseline.lastSyncedLocalRevision
+                            } else {
+                                localBookCount > 0
+                            }
 
                             when {
                                 localBookCount == 0 -> SyncDirection.DOWNLOAD
-                                deltaMs < FRESHNESS_TOLERANCE_MS -> null
-                                lastSync != null -> {
-                                    val localChanged = (localModified - lastSync) > FRESHNESS_TOLERANCE_MS
-                                    val remoteChanged = (remoteMod - lastSync) > FRESHNESS_TOLERANCE_MS
-                                    when {
-                                        localChanged && remoteChanged -> {
-                                            val err = SyncError.ConflictRequiresDecision(localModified, remoteMod)
-                                            updateState(
-                                                status = SyncStatus.CONFLICT,
-                                                isSyncing = false,
-                                                message = "同步冲突：本地与云端均有更新。",
-                                                progress = 0.0,
-                                                errorMessage = err.message
-                                            )
-                                            throw err
-                                        }
-                                        remoteChanged -> SyncDirection.DOWNLOAD
-                                        localChanged -> SyncDirection.UPLOAD
-                                        else -> if (localModified >= remoteMod) SyncDirection.UPLOAD else SyncDirection.DOWNLOAD
-                                    }
+                                !hasBaseline && localBookCount > 0 -> {
+                                    raiseConflict(
+                                        localModifiedMillis = localModified,
+                                        remoteModifiedMillis = remoteMod,
+                                        statusMessage = "同步冲突：首次关联检测到本地与云端均有书库数据。"
+                                    )
                                 }
-                                else -> if (localModified >= remoteMod) SyncDirection.UPLOAD else SyncDirection.DOWNLOAD
+                                !localChanged && !remoteChanged -> null
+                                !localChanged && remoteChanged -> SyncDirection.DOWNLOAD
+                                localChanged && !remoteChanged -> SyncDirection.UPLOAD
+                                else -> {
+                                    raiseConflict(
+                                        localModifiedMillis = localModified,
+                                        remoteModifiedMillis = remoteMod,
+                                        statusMessage = "同步冲突：本地与云端均有更新。"
+                                    )
+                                }
                             }
                         }
                     }
@@ -254,17 +486,43 @@ class SyncCoordinator(
             // 步骤 2：执行数据库同步（必须先成功，才能继续同步或清理文件！）
             when (resolvedDirection) {
                 SyncDirection.UPLOAD -> {
+                    ensureRemoteDirectory(client, remoteBase)
                     uploadDatabaseAtomically(
                         client = client,
                         remoteDBPath = remoteDBPath,
                         remoteTmpDBPath = remoteTmpDBPath
                     )
+                    val postUploadRes = (runCatching { client.readProps(remoteDBPath) }.getOrNull()
+                        as? WebDAVPropsLookupResult.Found)?.resource
+                    baselineStore.update { current ->
+                        current.copy(
+                            lastSyncedRemoteETag = postUploadRes?.etag,
+                            lastSyncedRemoteModifiedMillis = postUploadRes?.lastModifiedEpochMillis,
+                            lastSyncedLocalRevision = syncStartRevision,
+                            lastSyncedServerKey = currentServerKey
+                        )
+                    }
                 }
                 SyncDirection.DOWNLOAD -> {
                     downloadAndVerifyDatabase(
                         client = client,
                         remoteDBPath = effectiveRemoteDBPath
                     )
+                    var downloadedRes = (remoteLookup as? WebDAVPropsLookupResult.Found)?.resource
+                    if (downloadedRes == null ||
+                        (downloadedRes.etag.isNullOrBlank() && downloadedRes.lastModifiedEpochMillis == null)
+                    ) {
+                        downloadedRes = (runCatching { client.readProps(effectiveRemoteDBPath) }.getOrNull()
+                            as? WebDAVPropsLookupResult.Found)?.resource ?: downloadedRes
+                    }
+                    baselineStore.update { current ->
+                        current.copy(
+                            lastSyncedRemoteETag = downloadedRes?.etag,
+                            lastSyncedRemoteModifiedMillis = downloadedRes?.lastModifiedEpochMillis,
+                            lastSyncedLocalRevision = current.localDataRevision,
+                            lastSyncedServerKey = currentServerKey
+                        )
+                    }
                 }
                 else -> Unit
             }
@@ -280,12 +538,12 @@ class SyncCoordinator(
                 client = client,
                 remoteFilesDir = remoteFilesDir,
                 remoteCoversDir = remoteCoversDir,
-                allowPruneOrphans = allowPruneOrphans
+                allowPruneRemote = allowPruneOrphans && resolvedDirection == SyncDirection.UPLOAD,
+                allowPruneLocal = allowPruneOrphans && resolvedDirection == SyncDirection.DOWNLOAD
             )
 
             val finishedAt = System.currentTimeMillis()
-            lastSyncTimeMillis = finishedAt
-            runCatching { syncStateRepository.setValue(KEY_LAST_SYNC_TIME, finishedAt.toString()) }
+            baselineStore.update { it.copy(lastSyncTimeMillis = finishedAt) }
 
             val finalLocalCount = bookRepository.countNonDeleted()
             updateState(
@@ -361,6 +619,7 @@ class SyncCoordinator(
                     throw SyncError.AlreadySyncing
                 }
                 try {
+                    _pendingConflict.value = null
                     updateState(
                         status = SyncStatus.IDLE,
                         isSyncing = false,
@@ -417,6 +676,7 @@ class SyncCoordinator(
         }
 
         try {
+            _pendingConflict.value = null
             updateState(
                 status = SyncStatus.CONNECTING,
                 isSyncing = true,
@@ -425,17 +685,17 @@ class SyncCoordinator(
                 errorMessage = null
             )
 
+            val currentServerKey = buildServerKey(config)
             val client = makeTransport(config, passwordOverride)
-            val remoteBase = normalizedRemoteBase(config.remoteBasePath)
-            val remoteDBPath = "$remoteBase/database.db"
-            val remoteTmpDBPath = "$remoteBase/database.tmp.db"
-            val legacyRemoteDBPath = "$remoteBase/data/database7.db"
-            val remoteFilesDir = "$remoteBase/data/file"
-            val remoteCoversDir = "$remoteBase/data/cover"
-
-            client.createDirectory(remoteBase, recursive = true)
-            client.createDirectory(remoteFilesDir, recursive = true)
-            client.createDirectory(remoteCoversDir, recursive = true)
+            val remoteBase = effectiveRemoteBase(config)
+            val remoteDBPath = joinRemotePath(remoteBase, "database.db")
+            val remoteTmpDBPath = joinRemotePath(remoteBase, "database.tmp.db")
+            val legacyRemoteDBPaths = listOf(
+                joinRemotePath(remoteBase, "database7.db"),
+                joinRemotePath(remoteBase, "data/database7.db")
+            )
+            val remoteFilesDir = joinRemotePath(remoteBase, "data/file")
+            val remoteCoversDir = joinRemotePath(remoteBase, "data/cover")
 
             updateState(
                 status = SyncStatus.SYNCING_DATABASE,
@@ -446,10 +706,21 @@ class SyncCoordinator(
             var effectiveRemoteDBPath = remoteDBPath
             var remoteLookup = client.readProps(remoteDBPath)
             if (remoteLookup is WebDAVPropsLookupResult.NotFound) {
-                val legacyLookup = runCatching { client.readProps(legacyRemoteDBPath) }.getOrNull()
-                if (legacyLookup is WebDAVPropsLookupResult.Found) {
-                    remoteLookup = legacyLookup
-                    effectiveRemoteDBPath = legacyRemoteDBPath
+                for (legacyPath in legacyRemoteDBPaths) {
+                    val legacyLookup = try {
+                        client.readProps(legacyPath)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (auth: WebDAVError.Unauthorized) {
+                        throw auth
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (legacyLookup is WebDAVPropsLookupResult.Found) {
+                        remoteLookup = legacyLookup
+                        effectiveRemoteDBPath = legacyPath
+                        break
+                    }
                 }
             }
 
@@ -485,12 +756,25 @@ class SyncCoordinator(
                 }
             }
 
+            val postMergeSnapshotRevision = baselineStore.read().localDataRevision
+
             // 将合并后的完整本地数据库原子上传至云端
+            ensureRemoteDirectory(client, remoteBase)
             uploadDatabaseAtomically(
                 client = client,
                 remoteDBPath = remoteDBPath,
                 remoteTmpDBPath = remoteTmpDBPath
             )
+            val postUploadRes = (runCatching { client.readProps(remoteDBPath) }.getOrNull()
+                as? WebDAVPropsLookupResult.Found)?.resource
+            baselineStore.update { current ->
+                current.copy(
+                    lastSyncedRemoteETag = postUploadRes?.etag,
+                    lastSyncedRemoteModifiedMillis = postUploadRes?.lastModifiedEpochMillis,
+                    lastSyncedLocalRevision = postMergeSnapshotRevision,
+                    lastSyncedServerKey = currentServerKey
+                )
+            }
 
             // 同步书籍与封面文件
             updateState(
@@ -503,12 +787,12 @@ class SyncCoordinator(
                 client = client,
                 remoteFilesDir = remoteFilesDir,
                 remoteCoversDir = remoteCoversDir,
-                allowPruneOrphans = allowPruneOrphans
+                allowPruneRemote = allowPruneOrphans,
+                allowPruneLocal = allowPruneOrphans
             )
 
             val finishedAt = System.currentTimeMillis()
-            lastSyncTimeMillis = finishedAt
-            runCatching { syncStateRepository.setValue(KEY_LAST_SYNC_TIME, finishedAt.toString()) }
+            baselineStore.update { it.copy(lastSyncTimeMillis = finishedAt) }
 
             val finalLocalCount = bookRepository.countNonDeleted()
             updateState(
@@ -724,12 +1008,35 @@ class SyncCoordinator(
         val isDark: Boolean
     )
 
+    private data class RemoteAIConversationRow(
+        val id: String,
+        val title: String,
+        val bookId: Long?,
+        val providerId: String,
+        val model: String,
+        val createTime: Long,
+        val updateTime: Long
+    )
+
+    private data class RemoteAIMessageRow(
+        val id: String,
+        val conversationId: String,
+        val role: String,
+        val content: String,
+        val reasoningContent: String?,
+        val toolStepsJson: String,
+        val timestamp: Long,
+        val sequenceOrder: Int
+    )
+
     private suspend fun mergeRemoteDatabaseIntoLocal(stagingFile: File) {
         val remoteSnapshot = withContext(Dispatchers.IO) {
             readRemoteSnapshot(stagingFile)
         }
 
-        dbHelper.withTransaction { localDb ->
+        // Sync-internal merge refreshes UI observers (notify = true) WITHOUT bumping user localDataRevision
+        // or re-triggering auto-sync (recordUserMutation = false).
+        dbHelper.withTransaction(notify = true, recordUserMutation = false) { localDb ->
             // 1. 合并分组
             val groupIdMap = mutableMapOf(0L to 0L)
             val localGroupsByName = mutableMapOf<String, Long>()
@@ -1019,6 +1326,70 @@ class SyncCoordinator(
                     localDb.insertOrThrow("tb_themes", null, values)
                 }
             }
+
+            // 7. 合并 AI 对话与消息（按 id 合并，已存在对话保留较新 update_time，消息按 id INSERT OR IGNORE）
+            val validConversationIds = mutableSetOf<String>()
+            val localConvUpdateTimes = mutableMapOf<String, Long>()
+            localDb.rawQuery("SELECT id, update_time FROM tb_ai_conversations;", null).use { c ->
+                while (c.moveToNext()) {
+                    val cid = c.safeStringOrNull("id")?.takeIf { it.isNotBlank() } ?: continue
+                    validConversationIds.add(cid)
+                    localConvUpdateTimes[cid] = Iso8601DateHelper.parseEpochMillis(c.safeStringOrNull("update_time")) ?: 0L
+                }
+            }
+            for (rc in remoteSnapshot.aiConversations) {
+                if (rc.id.isBlank()) continue
+                val mappedBookId = rc.bookId?.let { bookIdMap[it] }
+                val existingUpdateTime = localConvUpdateTimes[rc.id]
+                if (existingUpdateTime == null) {
+                    val values = ContentValues().apply {
+                        put("id", rc.id)
+                        put("title", rc.title)
+                        if (mappedBookId != null) put("book_id", mappedBookId) else putNull("book_id")
+                        put("provider_id", rc.providerId)
+                        put("model", rc.model)
+                        put("create_time", Iso8601DateHelper.format(rc.createTime))
+                        put("update_time", Iso8601DateHelper.format(rc.updateTime))
+                    }
+                    localDb.insertWithOnConflict(
+                        "tb_ai_conversations",
+                        null,
+                        values,
+                        SQLiteDatabase.CONFLICT_IGNORE
+                    )
+                    validConversationIds.add(rc.id)
+                    localConvUpdateTimes[rc.id] = rc.updateTime
+                } else if (rc.updateTime > existingUpdateTime) {
+                    val values = ContentValues().apply {
+                        put("title", rc.title)
+                        if (mappedBookId != null) put("book_id", mappedBookId)
+                        put("provider_id", rc.providerId)
+                        put("model", rc.model)
+                        put("update_time", Iso8601DateHelper.format(rc.updateTime))
+                    }
+                    localDb.update("tb_ai_conversations", values, "id = ?", arrayOf(rc.id))
+                    localConvUpdateTimes[rc.id] = rc.updateTime
+                }
+            }
+            for (rm in remoteSnapshot.aiMessages) {
+                if (rm.id.isBlank() || rm.conversationId !in validConversationIds) continue
+                val values = ContentValues().apply {
+                    put("id", rm.id)
+                    put("conversation_id", rm.conversationId)
+                    put("role", rm.role)
+                    put("content", rm.content)
+                    if (rm.reasoningContent != null) put("reasoning_content", rm.reasoningContent) else putNull("reasoning_content")
+                    put("tool_steps_json", rm.toolStepsJson)
+                    put("timestamp", Iso8601DateHelper.format(rm.timestamp))
+                    put("sequence_order", rm.sequenceOrder)
+                }
+                localDb.insertWithOnConflict(
+                    "tb_ai_messages",
+                    null,
+                    values,
+                    SQLiteDatabase.CONFLICT_IGNORE
+                )
+            }
         }
     }
 
@@ -1029,7 +1400,9 @@ class SyncCoordinator(
         val readingTimes: List<RemoteReadingTimeRow>,
         val tags: List<RemoteTagRow>,
         val bookTagLinks: List<Pair<Long, Long>>,
-        val themes: List<RemoteThemeRow>
+        val themes: List<RemoteThemeRow>,
+        val aiConversations: List<RemoteAIConversationRow>,
+        val aiMessages: List<RemoteAIMessageRow>
     )
 
     private fun readRemoteSnapshot(stagingFile: File): RemoteDatabaseSnapshot {
@@ -1164,6 +1537,50 @@ class SyncCoordinator(
                 }
             } else emptyList()
 
+            val aiConversations = if ("tb_ai_conversations" in tables) {
+                db.rawQuery("SELECT * FROM tb_ai_conversations ORDER BY create_time ASC;", null).use { c ->
+                    buildList {
+                        while (c.moveToNext()) {
+                            val id = c.safeStringOrNull("id")?.takeIf { it.isNotBlank() } ?: continue
+                            add(
+                                RemoteAIConversationRow(
+                                    id = id,
+                                    title = c.safeStringOrNull("title") ?: "新对话",
+                                    bookId = c.safeLongOrNull("book_id"),
+                                    providerId = c.safeString("provider_id"),
+                                    model = c.safeString("model"),
+                                    createTime = Iso8601DateHelper.parseEpochMillis(c.safeStringOrNull("create_time")) ?: now,
+                                    updateTime = Iso8601DateHelper.parseEpochMillis(c.safeStringOrNull("update_time")) ?: now
+                                )
+                            )
+                        }
+                    }
+                }
+            } else emptyList()
+
+            val aiMessages = if ("tb_ai_messages" in tables) {
+                db.rawQuery("SELECT * FROM tb_ai_messages ORDER BY sequence_order ASC, timestamp ASC;", null).use { c ->
+                    buildList {
+                        while (c.moveToNext()) {
+                            val id = c.safeStringOrNull("id")?.takeIf { it.isNotBlank() } ?: continue
+                            val convId = c.safeStringOrNull("conversation_id")?.takeIf { it.isNotBlank() } ?: continue
+                            add(
+                                RemoteAIMessageRow(
+                                    id = id,
+                                    conversationId = convId,
+                                    role = c.safeStringOrNull("role") ?: "assistant",
+                                    content = c.safeString("content"),
+                                    reasoningContent = c.safeStringOrNull("reasoning_content"),
+                                    toolStepsJson = c.safeStringOrNull("tool_steps_json") ?: "[]",
+                                    timestamp = Iso8601DateHelper.parseEpochMillis(c.safeStringOrNull("timestamp")) ?: now,
+                                    sequenceOrder = c.safeInt("sequence_order")
+                                )
+                            )
+                        }
+                    }
+                }
+            } else emptyList()
+
             RemoteDatabaseSnapshot(
                 groups = groups,
                 books = books,
@@ -1171,7 +1588,9 @@ class SyncCoordinator(
                 readingTimes = readingTimes,
                 tags = tags,
                 bookTagLinks = bookTagLinks,
-                themes = themes
+                themes = themes,
+                aiConversations = aiConversations,
+                aiMessages = aiMessages
             )
         }
     }
@@ -1205,12 +1624,15 @@ class SyncCoordinator(
         client: WebDAVTransport,
         remoteFilesDir: String,
         remoteCoversDir: String,
-        allowPruneOrphans: Boolean
+        allowPruneRemote: Boolean,
+        allowPruneLocal: Boolean
     ): FileSyncStats {
         var uploaded = 0
         var downloaded = 0
         var prunedRemote = 0
         var prunedLocal = 0
+        var ensuredFilesDir = false
+        var ensuredCoversDir = false
 
         val activeBooks = bookRepository.fetchAll(includeDeleted = false)
         storage.ensureDirectoriesExist()
@@ -1232,8 +1654,12 @@ class SyncCoordinator(
             val bookFileName = localBookFile.name
             if (bookFileName.isNotEmpty()) {
                 expectedBookNames.add(bookFileName)
-                // 本地存在但云端缺失则上传；不自动全量下载远端书籍，保留仅云端省空间机制
-                if (localBookFile.exists() && localBookFile.isFile && bookFileName !in remoteBookNames) {
+                // 本地存在且非空但云端缺失则上传；不自动全量下载远端书籍，保留仅云端省空间机制
+                if (localBookFile.exists() && localBookFile.isFile && localBookFile.length() > 0L && bookFileName !in remoteBookNames) {
+                    if (!ensuredFilesDir) {
+                        ensureRemoteDirectory(client, remoteFilesDir)
+                        ensuredFilesDir = true
+                    }
                     activeUploadingBookIds.add(book.id)
                     try {
                         client.uploadFile(
@@ -1256,6 +1682,10 @@ class SyncCoordinator(
                 val localExists = coverFile.exists() && coverFile.isFile
                 val remoteExists = coverName in remoteCoverNames
                 if (localExists && !remoteExists) {
+                    if (!ensuredCoversDir) {
+                        ensureRemoteDirectory(client, remoteCoversDir)
+                        ensuredCoversDir = true
+                    }
                     client.uploadFile(
                         localFile = coverFile,
                         remotePath = "$remoteCoversDir/$coverName",
@@ -1285,8 +1715,10 @@ class SyncCoordinator(
             )
         }
 
-        // 仅在数据库已校验非空且允许清理时清理孤立文件
-        if (allowPruneOrphans && activeBooks.isNotEmpty()) {
+        // 安全孤立文件清理：
+        // - 仅在权威推送（UPLOAD / MERGE_BOTH）时清理远端孤立文件，绝不在 DOWNLOAD 或无变更同步中删除云端文件！
+        // - 仅在下载/合并（DOWNLOAD / MERGE_BOTH）且有效书籍非空时清理本地孤立文件。
+        if (allowPruneRemote && activeBooks.isNotEmpty()) {
             for (item in remoteBookItems) {
                 if (item.name !in expectedBookNames) {
                     runCatching { client.delete("$remoteFilesDir/${item.name}") }
@@ -1299,6 +1731,8 @@ class SyncCoordinator(
                     prunedRemote += 1
                 }
             }
+        }
+        if (allowPruneLocal && activeBooks.isNotEmpty()) {
             withContext(Dispatchers.IO) {
                 storage.filesDirectory.listFiles()?.forEach { file ->
                     if (file.isFile && !file.name.startsWith(".") && file.name !in expectedBookNames) {
@@ -1341,7 +1775,7 @@ class SyncCoordinator(
         if (config != null && config.enabled && config.url.isNotBlank()) {
             val client = runCatching { makeTransport(config, passwordOverride) }.getOrNull()
             if (client != null) {
-                val remoteFilesDir = "${normalizedRemoteBase(config.remoteBasePath)}/data/file"
+                val remoteFilesDir = joinRemotePath(effectiveRemoteBase(config), "data/file")
                 val items = runCatching { client.listDirectory(remoteFilesDir) }.getOrDefault(emptyList())
                 remoteFileNames = items.filter { !it.isDirectory }.map { it.name }.toSet()
             }
@@ -1358,7 +1792,7 @@ class SyncCoordinator(
                 continue
             }
             val localFile = book.resolvedFile(storage)
-            val existsLocally = localFile.exists() && localFile.isFile
+            val existsLocally = localFile.exists() && localFile.isFile && localFile.length() > 0L
             val existsRemotely = localFile.name in remoteFileNames
 
             result[book.id] = when {
@@ -1385,15 +1819,15 @@ class SyncCoordinator(
         if (!localFile.exists() || !localFile.isFile) return
         val fileName = localFile.name
 
-        if (verifyCloudCopy && config != null && config.enabled) {
+        if (verifyCloudCopy && localFile.length() > 0L && config != null && config.enabled) {
             val client = makeTransport(config, passwordOverride)
-            val remoteFilesDir = "${normalizedRemoteBase(config.remoteBasePath)}/data/file"
-            val remotePath = "$remoteFilesDir/$fileName"
+            val remoteFilesDir = resolveRelativePath(config, "data/file")
+            val remotePath = resolveRelativePath(config, "data/file/$fileName")
             val lookup = client.readProps(remotePath)
             if (lookup is WebDAVPropsLookupResult.NotFound) {
                 activeUploadingBookIds.add(book.id)
                 try {
-                    client.createDirectory(remoteFilesDir, recursive = true)
+                    ensureRemoteDirectory(client, remoteFilesDir)
                     client.uploadFile(localFile, remotePath, "application/octet-stream")
                 } finally {
                     activeUploadingBookIds.remove(book.id)
@@ -1414,30 +1848,167 @@ class SyncCoordinator(
         config: WebDAVConfig,
         passwordOverride: String? = null
     ): File {
-        val localFile = book.resolvedFile(storage)
-        if (localFile.exists() && localFile.isFile) {
-            return localFile
-        }
-
-        storage.ensureDirectoriesExist()
-        val fileName = localFile.name
-        val client = makeTransport(config, passwordOverride)
-        val remotePath = "${normalizedRemoteBase(config.remoteBasePath)}/data/file/$fileName"
-
-        activeDownloadingBookIds.add(book.id)
-        try {
-            val lookup = client.readProps(remotePath)
-            if (lookup !is WebDAVPropsLookupResult.Found) {
-                throw SyncError.BookFileUnavailableRemotely(fileName)
+        val bookMutex = perBookDownloadLocks.computeIfAbsent(book.id) { Mutex() }
+        return bookMutex.withLock {
+            val localFile = book.resolvedFile(storage)
+            val existingValid = withContext(Dispatchers.IO) {
+                if (localFile.exists() && localFile.isFile) {
+                    if (localFile.length() > 0L) {
+                        true
+                    } else {
+                        runCatching { localFile.delete() }
+                        false
+                    }
+                } else {
+                    false
+                }
             }
-            client.downloadFile(remotePath, localFile)
-            return localFile
-        } finally {
-            activeDownloadingBookIds.remove(book.id)
+            if (existingValid) {
+                return@withLock localFile
+            }
+
+            storage.ensureDirectoriesExist()
+            val fileName = localFile.name.trim()
+            if (fileName.isEmpty()) {
+                throw SyncError.BookFileUnavailableRemotely(book.filePath)
+            }
+            val client = makeTransport(config, passwordOverride)
+            val remotePath = resolveRelativePath(config, "data/file/$fileName")
+            val fullRemoteUrl = resolveFullRemoteUrl(config, "data/file/$fileName")
+
+            runCatching {
+                android.util.Log.i(
+                    LOG_TAG,
+                    "On-demand download start: bookId=${book.id}, title=《${book.title}》, remote=$fullRemoteUrl"
+                )
+            }
+            AppLogger.info("开始按需下载云端书籍《${book.title}》：$fileName", category = "同步")
+
+            activeDownloadingBookIds.add(book.id)
+            try {
+                val lookup = client.readProps(remotePath)
+                if (lookup !is WebDAVPropsLookupResult.Found) {
+                    runCatching {
+                        android.util.Log.w(
+                            LOG_TAG,
+                            "On-demand download 404: bookId=${book.id}, remote=$fullRemoteUrl"
+                        )
+                    }
+                    throw SyncError.BookFileUnavailableRemotely(fileName)
+                }
+                client.downloadFile(remotePath, localFile)
+
+                val downloadedSize = withContext(Dispatchers.IO) {
+                    if (localFile.exists() && localFile.isFile) localFile.length() else 0L
+                }
+                if (downloadedSize <= 0L) {
+                    withContext(Dispatchers.IO) { runCatching { localFile.delete() } }
+                    runCatching {
+                        android.util.Log.w(
+                            LOG_TAG,
+                            "On-demand download produced empty file: bookId=${book.id}, file=$fileName"
+                        )
+                    }
+                    throw SyncError.BookFileUnavailableRemotely(fileName)
+                }
+
+                runCatching {
+                    android.util.Log.i(
+                        LOG_TAG,
+                        "On-demand download succeeded: bookId=${book.id}, file=$fileName, bytes=$downloadedSize"
+                    )
+                }
+                AppLogger.info("按需下载书籍成功《${book.title}》：$fileName（$downloadedSize 字节）", category = "同步")
+                localFile
+            } catch (ce: CancellationException) {
+                runCatching {
+                    android.util.Log.i(
+                        LOG_TAG,
+                        "On-demand download cancelled: bookId=${book.id}, file=$fileName"
+                    )
+                }
+                throw ce
+            } catch (t: Throwable) {
+                runCatching {
+                    android.util.Log.w(
+                        LOG_TAG,
+                        "On-demand download failed: bookId=${book.id}, file=$fileName, error=${t.message ?: t.javaClass.simpleName}"
+                    )
+                }
+                AppLogger.warning(
+                    "按需下载书籍失败《${book.title}》：${t.message ?: t.javaClass.simpleName}",
+                    category = "同步"
+                )
+                throw t
+            } finally {
+                activeDownloadingBookIds.remove(book.id)
+            }
         }
     }
 
     // MARK: - Helpers
+
+    private fun isRemoteChanged(
+        hasBaseline: Boolean,
+        remoteResource: WebDAVResource,
+        baseline: SyncBaseline
+    ): Boolean {
+        if (!hasBaseline) return true
+        val curEtag = remoteResource.etag?.trim()?.takeIf { it.isNotEmpty() }
+        val lastEtag = baseline.lastSyncedRemoteETag?.trim()?.takeIf { it.isNotEmpty() }
+        val curMod = remoteResource.lastModifiedEpochMillis
+        val lastMod = baseline.lastSyncedRemoteModifiedMillis
+        return when {
+            curEtag != null && lastEtag != null -> {
+                if (curEtag != lastEtag) {
+                    true
+                } else if (curMod != null && lastMod != null) {
+                    abs(curMod - lastMod) > REMOTE_MOD_TOLERANCE_MS
+                } else {
+                    false
+                }
+            }
+            curMod != null && lastMod != null -> {
+                abs(curMod - lastMod) > REMOTE_MOD_TOLERANCE_MS
+            }
+            else -> true
+        }
+    }
+
+    private fun raiseConflict(
+        localModifiedMillis: Long,
+        remoteModifiedMillis: Long,
+        statusMessage: String
+    ): Nothing {
+        val err = SyncError.ConflictRequiresDecision(localModifiedMillis, remoteModifiedMillis)
+        _pendingConflict.value = SyncConflictInfo(localModifiedMillis, remoteModifiedMillis)
+        updateState(
+            status = SyncStatus.CONFLICT,
+            isSyncing = false,
+            message = statusMessage,
+            progress = 0.0,
+            errorMessage = err.message
+        )
+        throw err
+    }
+
+    private suspend fun ensureRemoteDirectory(client: WebDAVTransport, remotePath: String) {
+        val normalized = remotePath.trim().trim('/')
+        if (normalized.isEmpty()) return
+        val existing = try {
+            client.readProps("$normalized/")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (auth: WebDAVError.Unauthorized) {
+            throw auth
+        } catch (_: Throwable) {
+            null
+        }
+        if (existing is WebDAVPropsLookupResult.Found && existing.resource.isDirectory) {
+            return
+        }
+        client.createDirectory(normalized, recursive = true)
+    }
 
     private fun makeTransport(config: WebDAVConfig, passwordOverride: String?): WebDAVTransport {
         val trimmedUrl = config.url.trim()
@@ -1454,11 +2025,6 @@ class SyncCoordinator(
             password = password,
             clientFactory = clientFactory
         )
-    }
-
-    private fun normalizedRemoteBase(raw: String): String {
-        val trimmed = raw.trim().trim('/')
-        return trimmed.ifEmpty { "anx" }
     }
 
     private fun updateState(
@@ -1550,8 +2116,109 @@ class SyncCoordinator(
     }
 
     companion object {
-        private const val FRESHNESS_TOLERANCE_MS = 5_000L
+        private const val LOG_TAG = "LaPlaceSync"
+        private const val REMOTE_MOD_TOLERANCE_MS = 2_000L
         private const val SQLITE_MIME_TYPE = "application/x-sqlite3"
-        private const val KEY_LAST_SYNC_TIME = "sync.last_sync_time_millis"
+
+        fun isBookFilePresentLocally(book: Book, storage: AppStoragePaths): Boolean {
+            val file = book.resolvedFile(storage)
+            return file.exists() && file.isFile && file.length() > 0L
+        }
+
+        /**
+         * 解析最终生效的相对同步目录：
+         * - 去除首尾空白与 `/`；若留空则直接返回 `""`（允许 `config.url` 本身作为同步根目录，绝不强行回填 `"anx"`）。
+         * - 智能去重：若 `config.url` 解码后的路径已精确等于该目录或以 `"/$trimmedBase"` 结尾，
+         *   返回 `""`，避免拼出 `.../LaPlace-Reader/LaPlace-Reader/database.db` 重复路径。
+         */
+        fun effectiveRemoteBase(config: WebDAVConfig): String {
+            val trimmedBase = config.remoteBasePath
+                .trim()
+                .split('/')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .joinToString("/")
+            if (trimmedBase.isEmpty()) return ""
+
+            val rawUrl = config.url.trim()
+            if (rawUrl.isEmpty()) return trimmedBase
+
+            val decodedUrlPath = rawUrl.toHttpUrlOrNull()
+                ?.pathSegments
+                ?.filter { it.isNotEmpty() }
+                ?.joinToString("/")
+                ?: runCatching {
+                    URI(rawUrl).path
+                        ?.trim('/')
+                        ?.split('/')
+                        ?.filter { it.isNotEmpty() }
+                        ?.joinToString("/")
+                        .orEmpty()
+                }.getOrDefault("")
+
+            if (decodedUrlPath == trimmedBase || decodedUrlPath.endsWith("/$trimmedBase")) {
+                return ""
+            }
+            return trimmedBase
+        }
+
+        internal fun joinRemotePath(base: String, relative: String): String {
+            val cleanBase = base.trim().trim('/')
+            val cleanRelative = relative.trim().trim('/')
+            return when {
+                cleanBase.isEmpty() -> cleanRelative
+                cleanRelative.isEmpty() -> cleanBase
+                else -> "$cleanBase/$cleanRelative"
+            }
+        }
+
+        fun resolveRelativePath(config: WebDAVConfig, relativePath: String): String =
+            joinRemotePath(effectiveRemoteBase(config), relativePath)
+
+        /**
+         * 将同步根目录下的相对路径（如 `"database.db"`）解析为完整 WebDAV URL（已自动应用空目录与重复目录去重）。
+         */
+        fun resolveFullRemoteUrl(config: WebDAVConfig, relativePath: String): String {
+            val trimmedUrl = config.url.trim()
+            if (trimmedUrl.isEmpty()) return ""
+            val transportPath = resolveRelativePath(config, relativePath)
+            val parsed = trimmedUrl.toHttpUrlOrNull()
+            if (parsed != null) {
+                val sanitizedBase = if (parsed.username.isEmpty() && parsed.password.isEmpty()) {
+                    parsed
+                } else {
+                    parsed.newBuilder().username("").password("").build()
+                }
+                return WebDAVClient.buildUrl(sanitizedBase, transportPath).toString()
+            }
+            val baseTrimmed = trimmedUrl.trimEnd('/')
+            return if (transportPath.isEmpty()) baseTrimmed else "$baseTrimmed/$transportPath"
+        }
+
+        /**
+         * 格式化用于设置副标题展示的紧凑端点路径（含 host、URL 路径与去重后的有效目录）。
+         */
+        fun formatDisplayEndpoint(config: WebDAVConfig): String {
+            val rawUrl = config.url.trim()
+            if (rawUrl.isEmpty()) return ""
+            val effectiveBase = effectiveRemoteBase(config)
+            val baseSegments = effectiveBase.split('/').filter { it.isNotEmpty() }
+            val parsed = rawUrl.toHttpUrlOrNull()
+            if (parsed != null) {
+                val defaultPort = okhttp3.HttpUrl.defaultPort(parsed.scheme)
+                val hostPart = if (parsed.port != defaultPort) "${parsed.host}:${parsed.port}" else parsed.host
+                val allSegments = parsed.pathSegments.filter { it.isNotEmpty() } + baseSegments
+                return if (allSegments.isEmpty()) hostPart else "$hostPart/${allSegments.joinToString("/")}"
+            }
+            val withoutScheme = rawUrl.substringAfter("://", rawUrl).trimEnd('/')
+            return if (effectiveBase.isEmpty()) withoutScheme else "$withoutScheme/$effectiveBase"
+        }
+
+        fun buildServerKey(config: WebDAVConfig): String {
+            val trimmedUrl = config.url.trim().trimEnd('/')
+            val trimmedUsername = config.username.trim()
+            val effectiveBase = effectiveRemoteBase(config)
+            return "$trimmedUrl|$trimmedUsername|$effectiveBase"
+        }
     }
 }

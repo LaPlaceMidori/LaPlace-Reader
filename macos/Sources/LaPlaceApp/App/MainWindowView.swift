@@ -14,17 +14,24 @@ private enum SidebarItem: Hashable {
 
 /// Primary single-window macOS shell:
 /// - Library mode: unified toolbar (100% fixed button positions across every tab), translucent
-///   sidebar with dynamic accent selection (阅读库 / 分组 / 标签 / 系统), inline Settings, ⌘K
-///   Spotlight palette, and drag-and-drop import.
+///   sidebar with dynamic accent selection (阅读库 / 分组 / 标签 + unified footer), inline Settings,
+///   ⌘K Spotlight palette, and drag-and-drop import.
 /// - Reader mode: renders `ReaderWindowView` full-window inside the SAME window (no popup windows),
 ///   returning smoothly to the active library section via `← 书架` or `⌘[`.
 public struct MainWindowView: View {
     @Bindable var appState: AppState
 
     @DSAmbient private var ambient
+    @AppStorage("sidebar.groups.expanded") private var groupsExpanded: Bool = true
+    @AppStorage("sidebar.tags.expanded") private var tagsExpanded: Bool = false
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var showSyncPopover: Bool = false
     @State private var showFooterSyncPopover: Bool = false
+    @State private var showCreateFolderAlert: Bool = false
+    @State private var createFolderParentId: Int64 = 0
+    @State private var newFolderName: String = ""
+    @State private var showCreateTagAlert: Bool = false
+    @State private var newTagName: String = ""
 
     public init(appState: AppState) {
         self.appState = appState
@@ -61,7 +68,11 @@ public struct MainWindowView: View {
             } else {
                 NavigationSplitView(columnVisibility: $columnVisibility) {
                     sidebarView
-                        .navigationSplitViewColumnWidth(min: 200, ideal: 232, max: 300)
+                        .navigationSplitViewColumnWidth(
+                            min: LPSidebarLayout.minWidth,
+                            ideal: LPSidebarLayout.idealWidth,
+                            max: LPSidebarLayout.maxWidth
+                        )
                 } detail: {
                     detailContent
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -119,12 +130,46 @@ public struct MainWindowView: View {
                 columnVisibility = next
             }
         }
+        .onChange(of: appState.newFolderTrigger) { _, _ in
+            let parentId = appState.selectedSidebarSection == .bookshelf ? appState.activeGroupId : 0
+            presentCreateFolderAlert(parentId: parentId)
+        }
         .task {
             await appState.bootstrap()
         }
         .sheet(isPresented: $appState.showImportDialog) {
             ImportDialogView(appState: appState, urls: appState.pendingImportURLs)
                 .preferredColorScheme(appState.preferredColorScheme)
+        }
+        .alert("新建书架分组", isPresented: $showCreateFolderAlert) {
+            TextField("分组名称", text: $newFolderName)
+            Button("创建") {
+                let trimmed = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                let parentId = createFolderParentId
+                Task {
+                    _ = try? await appState.groupRepo.insert(name: trimmed, parentId: parentId)
+                    await appState.refreshGroups()
+                    if parentId == 0 {
+                        groupsExpanded = true
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .alert("新建标签", isPresented: $showCreateTagAlert) {
+            TextField("标签名称", text: $newTagName)
+            Button("创建") {
+                let trimmed = newTagName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                let colorRGB = LaPlacePalette.tagRGBPresets[appState.tags.count % LaPlacePalette.tagRGBPresets.count]
+                Task {
+                    _ = try? await appState.tagRepo.upsertTag(name: trimmed, colorRGB: colorRGB)
+                    await appState.refreshTags()
+                    tagsExpanded = true
+                }
+            }
+            Button("取消", role: .cancel) {}
         }
         .alert(
             "检测到云端同步冲突",
@@ -134,20 +179,21 @@ public struct MainWindowView: View {
             ),
             presenting: appState.pendingSyncConflict
         ) { _ in
-            Button("上传本地覆盖云端") {
-                appState.pendingSyncConflict = nil
-                Task { await appState.triggerSync(direction: .upload, trigger: .manual) }
+            Button("智能合并") {
+                Task { await appState.resolveSyncConflict(.mergeBoth) }
             }
-            Button("下载云端覆盖本地") {
-                appState.pendingSyncConflict = nil
-                Task { await appState.triggerSync(direction: .download, trigger: .manual) }
+            Button("以本地为准（上传）") {
+                Task { await appState.resolveSyncConflict(.useLocal) }
+            }
+            Button("以云端为准（下载）") {
+                Task { await appState.resolveSyncConflict(.useRemote) }
             }
             Button("取消", role: .cancel) {
-                appState.pendingSyncConflict = nil
+                Task { await appState.resolveSyncConflict(.cancel) }
             }
         } message: { conflict in
             Text(
-                "本地修改时间：\(UIFormatters.formatDate(conflict.localModified, includeTime: true))\n云端修改时间：\(UIFormatters.formatDate(conflict.remoteModified, includeTime: true))\n请选择保留哪一方的数据。"
+                "本地修改时间：\(UIFormatters.formatDate(conflict.localModified, includeTime: true))\n云端修改时间：\(UIFormatters.formatDate(conflict.remoteModified, includeTime: true))\n请选择处理方式：推荐「智能合并」保留双方书籍、笔记与阅读进度。"
             )
         }
     }
@@ -213,68 +259,70 @@ public struct MainWindowView: View {
                 }
             }
 
-            if !rootFolders.isEmpty {
-                Section {
-                    ForEach(rootFolders) { group in
-                        let item = SidebarItem.group(group.id)
-                        let isSelected = currentSidebarItem == item
-                        SidebarNavRow(
-                            title: group.name,
-                            systemImage: isSelected ? "folder.fill" : "folder",
-                            badge: groupCounts[group.id] ?? 0,
-                            isSelected: isSelected
-                        ) {
-                            selectSidebarItem(item)
+            Section {
+                if groupsExpanded {
+                    if rootFolders.isEmpty {
+                        LPSidebarEmptyActionRow("新建分组") {
+                            presentCreateFolderAlert()
                         }
-                    }
-                } header: {
-                    HStack {
-                        Text("分组")
-                        Spacer()
-                        Button {
-                            appState.selectedSidebarSection = .bookshelf
-                            appState.newFolderTrigger += 1
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .semibold))
-                                .frame(width: 22, height: 22)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
-                        .padding(.trailing, 6)
-                        .help("新建书架分组")
-                        .accessibilityLabel("新建书架分组")
-                    }
-                }
-            }
-
-            if !appState.tags.isEmpty {
-                Section("标签") {
-                    ForEach(appState.tags.prefix(12)) { tag in
-                        let item = SidebarItem.tag(tag.id)
-                        SidebarNavRow(
-                            title: tag.name,
-                            systemImage: "tag",
-                            badge: tagCounts[tag.id] ?? 0,
-                            isSelected: currentSidebarItem == item,
-                            iconTint: eInk ? nil : Color(laPlaceRGB: tag.colorRGB)
-                        ) {
-                            selectSidebarItem(item)
+                    } else {
+                        ForEach(rootFolders) { group in
+                            let item = SidebarItem.group(group.id)
+                            let isSelected = currentSidebarItem == item
+                            SidebarNavRow(
+                                title: group.name,
+                                systemImage: isSelected ? "folder.fill" : "folder",
+                                badge: groupCounts[group.id] ?? 0,
+                                isSelected: isSelected
+                            ) {
+                                selectSidebarItem(item)
+                            }
                         }
                     }
                 }
-            }
-
-            Section("系统") {
-                let item = SidebarItem.section(.settings)
-                SidebarNavRow(
-                    title: MainSidebarSection.settings.title,
-                    systemImage: MainSidebarSection.settings.systemImage,
-                    badge: 0,
-                    isSelected: currentSidebarItem == item
+            } header: {
+                LPSidebarGroupHeader(
+                    "分组",
+                    count: groupsExpanded ? nil : rootFolders.count,
+                    isExpanded: $groupsExpanded,
+                    addHelp: "新建分组 (⌘⇧N)"
                 ) {
-                    selectSidebarItem(item)
+                    groupsExpanded = true
+                    presentCreateFolderAlert()
+                }
+            }
+
+            Section {
+                if tagsExpanded {
+                    if appState.tags.isEmpty {
+                        LPSidebarEmptyActionRow("新建标签") {
+                            presentCreateTagAlert()
+                        }
+                    } else {
+                        ForEach(appState.tags) { tag in
+                            let item = SidebarItem.tag(tag.id)
+                            let isSelected = currentSidebarItem == item
+                            SidebarNavRow(
+                                title: tag.name,
+                                systemImage: "tag",
+                                badge: tagCounts[tag.id] ?? 0,
+                                isSelected: isSelected,
+                                iconTint: isSelected ? nil : Color(laPlaceRGB: tag.colorRGB)
+                            ) {
+                                selectSidebarItem(item)
+                            }
+                        }
+                    }
+                }
+            } header: {
+                LPSidebarGroupHeader(
+                    "标签",
+                    count: tagsExpanded ? nil : appState.tags.count,
+                    isExpanded: $tagsExpanded,
+                    addHelp: "新建标签"
+                ) {
+                    tagsExpanded = true
+                    presentCreateTagAlert()
                 }
             }
         }
@@ -288,6 +336,17 @@ public struct MainWindowView: View {
         .navigationTitle("LaPlace Reader")
     }
 
+    private func presentCreateFolderAlert(parentId: Int64 = 0) {
+        createFolderParentId = parentId
+        newFolderName = ""
+        showCreateFolderAlert = true
+    }
+
+    private func presentCreateTagAlert() {
+        newTagName = ""
+        showCreateTagAlert = true
+    }
+
     private func sidebarBadge(for section: MainSidebarSection) -> Int {
         switch section {
         case .bookshelf:
@@ -299,7 +358,7 @@ public struct MainWindowView: View {
         }
     }
 
-    // MARK: - Sidebar Footer (sync capsule + suite app switcher + storage hint)
+    // MARK: - Unified Sidebar Footer (Sync Capsule + App Switcher + Settings)
 
     private var syncFooterState: (icon: String, title: String, subtitle: String, tint: Color) {
         let snap = appState.syncSnapshot
@@ -309,49 +368,40 @@ public struct MainWindowView: View {
         if snap.isSyncing {
             return ("arrow.triangle.2.circlepath.icloud", "正在同步…", "\(Int((snap.progress * 100).rounded()))%", Theme.info)
         }
+        if snap.phase == .conflict {
+            return ("exclamationmark.icloud", "同步冲突", "请选择合并或覆盖方式", Theme.warning)
+        }
         if let err = snap.errorMessage, !err.isEmpty {
             return ("exclamationmark.icloud", "同步失败", err, Theme.danger)
         }
-        let last = appState.syncPrefs.lastSyncDate
+        let last = appState.syncPrefs.lastSyncDate ?? snap.lastSyncTime
         return ("checkmark.icloud", "已同步", last == nil ? "尚未同步" : RelativeTime.string(from: last!), Theme.success)
     }
 
     private var sidebarFooter: some View {
         let state = syncFooterState
-        let totalSize = appState.books.reduce(Int64(0)) { $0 + max(0, $1.fileSize) }
-        return VStack(alignment: .leading, spacing: LPTheme.Space.s) {
+        return LPSidebarFooter(
+            currentApp: .reader,
+            isSettingsSelected: appState.selectedSidebarSection == .settings,
+            settingsHelp: "设置 (⌘,)",
+            onOpenSettings: {
+                appState.openSettings()
+            }
+        ) {
             LPSidebarSyncCapsule(
                 icon: state.icon,
                 title: state.title,
                 subtitle: state.subtitle,
                 tint: state.tint,
                 isSyncing: appState.syncSnapshot.isSyncing,
-                helpText: "云同步状态与操作"
+                helpText: "云同步状态与操作 (⌘R)"
             ) {
                 showFooterSyncPopover.toggle()
             }
             .popover(isPresented: $showFooterSyncPopover, arrowEdge: .trailing) {
                 SyncStatusPopover(appState: appState)
             }
-
-            VStack(alignment: .leading, spacing: LPTheme.Space.xs) {
-                LPAppSwitcherMenu(currentApp: .reader, showsLabel: true, useLocalizedNames: false)
-
-                HStack(spacing: 6) {
-                    Image(systemName: "internaldrive")
-                        .font(.system(size: 11, weight: .medium))
-                    Text("书库 \(appState.books.count) 本 · \(UIFormatters.formatByteCount(totalSize))")
-                        .font(LPTheme.Typography.micro)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                }
-                .foregroundStyle(.tertiary)
-                .padding(.leading, LPTheme.Space.s)
-            }
         }
-        .padding(.horizontal, LPTheme.Space.m)
-        .padding(.top, LPTheme.Space.s)
-        .padding(.bottom, LPTheme.Space.m)
     }
 
     // MARK: - Detail View
@@ -534,7 +584,7 @@ private struct SidebarNavRow: View {
             iconTint: iconTint,
             action: action
         )
-        .listRowInsets(EdgeInsets(top: 1, leading: 6, bottom: 1, trailing: 6))
+        .listRowInsets(LPSidebarLayout.rowInsets)
     }
 }
 

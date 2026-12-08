@@ -20,6 +20,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 sealed class DatabaseException(message: String, cause: Throwable? = null) : Exception(message, cause) {
     class IntegrityCheckFailed(details: String) : DatabaseException("SQLite 完整性校验失败：$details")
@@ -41,8 +43,14 @@ class LaPlaceDatabaseHelper(
     SCHEMA_VERSION
 ) {
     private val ioMutex = Mutex()
+    private val changeVersionCounter = AtomicLong(0L)
     private val _changeVersion = MutableStateFlow(0L)
     val changeVersion: StateFlow<Long> = _changeVersion.asStateFlow()
+
+    private val userMutationCounter = AtomicLong(0L)
+    private val _userMutationVersion = MutableStateFlow(0L)
+    val userMutationVersion: StateFlow<Long> = _userMutationVersion.asStateFlow()
+    private val userMutationListeners = ConcurrentHashMap<String, () -> Unit>()
 
     val databaseFile: File
         get() = File(databasePath)
@@ -70,14 +78,31 @@ class LaPlaceDatabaseHelper(
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
         if (!db.isReadOnly) {
-            // Ensure Android-local sync state table exists even if DB was synced down from macOS.
-            db.execSQL(CREATE_SYNC_STATE_TABLE_SQL)
+            // Read-check first so opening an existing DB performs ZERO writes and never dirties WAL/mtime.
+            if (!tableExists(db, "tb_sync_state")) {
+                db.execSQL(CREATE_SYNC_STATE_TABLE_SQL)
+            }
             ensureSeedData(db)
         }
     }
 
     fun notifyChanged() {
-        _changeVersion.value = _changeVersion.value + 1L
+        _changeVersion.value = changeVersionCounter.incrementAndGet()
+    }
+
+    fun registerUserMutationListener(key: String, listener: () -> Unit) {
+        userMutationListeners[key] = listener
+    }
+
+    fun unregisterUserMutationListener(key: String) {
+        userMutationListeners.remove(key)
+    }
+
+    fun recordUserMutation() {
+        _userMutationVersion.value = userMutationCounter.incrementAndGet()
+        userMutationListeners.values.forEach { listener ->
+            runCatching { listener() }
+        }
     }
 
     suspend fun <T> withRead(block: (SQLiteDatabase) -> T): T = withContext(Dispatchers.IO) {
@@ -86,9 +111,16 @@ class LaPlaceDatabaseHelper(
         }
     }
 
-    suspend fun <T> withWrite(notify: Boolean = true, block: (SQLiteDatabase) -> T): T = withContext(Dispatchers.IO) {
+    suspend fun <T> withWrite(
+        notify: Boolean = true,
+        recordUserMutation: Boolean = notify,
+        block: (SQLiteDatabase) -> T
+    ): T = withContext(Dispatchers.IO) {
         ioMutex.withLock {
             val result = block(writableDatabase)
+            if (recordUserMutation) {
+                recordUserMutation()
+            }
             if (notify) {
                 notifyChanged()
             }
@@ -96,19 +128,30 @@ class LaPlaceDatabaseHelper(
         }
     }
 
-    suspend fun <T> withTransaction(notify: Boolean = true, block: (SQLiteDatabase) -> T): T = withContext(Dispatchers.IO) {
+    suspend fun <T> withTransaction(
+        notify: Boolean = true,
+        recordUserMutation: Boolean = notify,
+        block: (SQLiteDatabase) -> T
+    ): T = withContext(Dispatchers.IO) {
         ioMutex.withLock {
             val db = writableDatabase
+            var committed = false
             db.beginTransactionNonExclusive()
             try {
                 val result = block(db)
                 db.setTransactionSuccessful()
-                if (notify) {
-                    notifyChanged()
-                }
+                committed = true
                 result
             } finally {
                 db.endTransaction()
+                if (committed) {
+                    if (recordUserMutation) {
+                        recordUserMutation()
+                    }
+                    if (notify) {
+                        notifyChanged()
+                    }
+                }
             }
         }
     }
@@ -239,15 +282,28 @@ class LaPlaceDatabaseHelper(
         }
     }
 
+    private fun tableExists(db: SQLiteDatabase, tableName: String): Boolean {
+        return db.rawQuery(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1;",
+            arrayOf(tableName)
+        ).use { it.moveToFirst() }
+    }
+
     private fun ensureSeedData(db: SQLiteDatabase) {
-        val now = Iso8601DateHelper.nowString()
-        db.execSQL(
-            """
-            INSERT OR IGNORE INTO tb_groups (id, name, parent_id, is_deleted, create_time, update_time)
-            VALUES (0, 'Root', NULL, 0, ?, ?);
-            """.trimIndent(),
-            arrayOf(now, now)
-        )
+        val hasRootGroup = db.rawQuery(
+            "SELECT 1 FROM tb_groups WHERE id = 0 LIMIT 1;",
+            null
+        ).use { it.moveToFirst() }
+        if (!hasRootGroup) {
+            val now = Iso8601DateHelper.nowString()
+            db.execSQL(
+                """
+                INSERT OR IGNORE INTO tb_groups (id, name, parent_id, is_deleted, create_time, update_time)
+                VALUES (0, 'Root', NULL, 0, ?, ?);
+                """.trimIndent(),
+                arrayOf(now, now)
+            )
+        }
 
         val themeCount = db.rawQuery("SELECT COUNT(*) FROM tb_themes;", null).use { c ->
             if (c.moveToFirst()) c.getInt(0) else 0

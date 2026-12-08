@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.net.Uri
 import android.os.BatteryManager
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
@@ -142,6 +143,7 @@ import com.laplacereader.core.model.ReadingInfoConfig
 import com.laplacereader.core.model.ReadingInfoSlot
 import com.laplacereader.core.model.TTSPlaybackStatus
 import com.laplacereader.core.model.TranslationDisplayMode
+import com.laplacereader.core.model.WebDAVConfig
 import com.laplacereader.core.model.WritingMode
 import com.laplacereader.engine.model.BookSearchHit
 import com.laplacereader.engine.model.BookTOCItem
@@ -151,6 +153,8 @@ import com.laplacereader.engine.render.BookPaginationEngine
 import com.laplacereader.engine.render.ChapterDocumentBuilder
 import com.laplacereader.engine.render.ChapterPaginationResult
 import com.laplacereader.engine.render.ChapterRenderModel
+import com.laplacereader.services.sync.SyncCoordinator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -189,7 +193,9 @@ fun ReaderScreen(
     delegates: ReaderDelegates = ReaderDelegates(),
     volumeKeyEvents: Flow<VolumeKeyDirection> = emptyFlow(),
     onBack: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    syncCoordinator: SyncCoordinator? = null,
+    webDAVConfig: WebDAVConfig = WebDAVConfig()
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -203,8 +209,11 @@ fun ReaderScreen(
     var book by remember(bookId) { mutableStateOf(initialBook) }
     var parsedBook by remember(bookId) { mutableStateOf<ParsedBook?>(null) }
     var isLoading by remember(bookId) { mutableStateOf(true) }
+    var loadingStatusText by remember(bookId) { mutableStateOf("正在打开…") }
     var loadError by remember(bookId) { mutableStateOf<String?>(null) }
     var reloadTrigger by remember(bookId) { mutableIntStateOf(0) }
+    val updatedSyncCoordinator by rememberUpdatedState(syncCoordinator)
+    val updatedWebDAVConfig by rememberUpdatedState(webDAVConfig)
 
     // Reading location & pagination state
     var currentChapterIndex by remember(bookId) { mutableIntStateOf(0) }
@@ -563,9 +572,21 @@ fun ReaderScreen(
         )
     }
 
-    // Load book & parse via BookEngineRouter
+    // System Back leaves the reader cleanly (including cancelling an in-progress cloud download)
+    BackHandler(
+        enabled = !showTocDrawer &&
+            !showStyleSheet &&
+            !showSearchSheet &&
+            activeLightboxImage == null &&
+            activeSharePayload == null
+    ) {
+        onBack()
+    }
+
+    // Load book (auto-downloading cloud-only books on demand via WebDAV) & parse via BookEngineRouter
     LaunchedEffect(bookId, reloadTrigger) {
         isLoading = true
+        loadingStatusText = "正在打开…"
         loadError = null
         val loadedBook = initialBook ?: withContext(Dispatchers.IO) {
             delegates.bookData.loadBook(bookId)
@@ -577,9 +598,46 @@ fun ReaderScreen(
         }
         book = loadedBook
 
-        val file = loadedBook.resolvedFile(storagePaths)
-        val parsedResult = runCatching {
-            BookEngineRouter.openBook(file, readingSettings.activeChapterSplitRule)
+        var file = loadedBook.resolvedFile(storagePaths)
+        val localFileMissing = withContext(Dispatchers.IO) {
+            !file.exists() || !file.isFile || file.length() == 0L
+        }
+        if (localFileMissing) {
+            val webDAV = updatedWebDAVConfig
+            val coordinator = updatedSyncCoordinator
+            if (coordinator != null && webDAV.enabled && webDAV.url.isNotBlank()) {
+                loadingStatusText = "正在从云端下载《${loadedBook.title.ifBlank { "书籍" }}》…"
+                try {
+                    val downloaded = coordinator.downloadBookOnDemand(
+                        book = loadedBook,
+                        config = webDAV
+                    )
+                    val verifiedReady = withContext(Dispatchers.IO) {
+                        downloaded.exists() && downloaded.isFile && downloaded.length() > 0L
+                    }
+                    if (!verifiedReady) {
+                        loadError = "云端下载完成但书籍文件为空，请点击重试"
+                        isLoading = false
+                        return@LaunchedEffect
+                    }
+                    file = downloaded
+                    loadingStatusText = "正在打开…"
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    loadError = err.message?.takeIf { it.isNotBlank() } ?: "从云端下载书籍失败，请检查网络后重试"
+                    isLoading = false
+                    return@LaunchedEffect
+                }
+            }
+        }
+
+        val parsedResult = try {
+            Result.success(BookEngineRouter.openBook(file, readingSettings.activeChapterSplitRule))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Result.failure(err)
         }
         parsedResult.fold(
             onSuccess = { parsed ->
@@ -1108,7 +1166,7 @@ fun ReaderScreen(
                             isLoading -> {
                                 LaPlaceEmptyState(
                                     icon = Icons.AutoMirrored.Rounded.MenuBook,
-                                    title = "正在打开…",
+                                    title = loadingStatusText,
                                     isLoading = true,
                                     modifier = Modifier.align(Alignment.Center)
                                 )
@@ -1316,8 +1374,9 @@ fun ReaderScreen(
 
                 // 3. MINIMAL TOP BAR (4 items ONLY: Back + Book Title + Bookmark + Overflow MoreVert)
                 val menuVisible = chromeVisible && !showTocDrawer && !showStyleSheet
+                val topBarVisible = (chromeVisible || isLoading || loadError != null) && !showTocDrawer && !showStyleSheet
                 AnimatedVisibility(
-                    visible = menuVisible,
+                    visible = topBarVisible,
                     enter = if (eInkMode) fadeIn(snap()) else slideInVertically(tween(220)) { -it } + fadeIn(tween(180)),
                     exit = if (eInkMode) fadeOut(snap()) else slideOutVertically(tween(180)) { -it } + fadeOut(tween(150)),
                     modifier = Modifier.align(Alignment.TopCenter)
@@ -1361,28 +1420,29 @@ fun ReaderScreen(
                                         .padding(horizontal = 8.dp)
                                 )
 
-                                IconButton(
-                                    onClick = ::toggleBookmarkAtCurrentLocation,
-                                    modifier = Modifier.size(48.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (isCurrentBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                                        contentDescription = "书签",
-                                        tint = if (isCurrentBookmarked) tokens.accent else tokens.textSecondary
-                                    )
-                                }
-
-                                Box {
+                                if (!isLoading && loadError == null && parsedBook != null) {
                                     IconButton(
-                                        onClick = { showMoreMenu = true },
+                                        onClick = ::toggleBookmarkAtCurrentLocation,
                                         modifier = Modifier.size(48.dp)
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.MoreVert,
-                                            contentDescription = "更多",
-                                            tint = tokens.textSecondary
+                                            imageVector = if (isCurrentBookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                                            contentDescription = "书签",
+                                            tint = if (isCurrentBookmarked) tokens.accent else tokens.textSecondary
                                         )
                                     }
+
+                                    Box {
+                                        IconButton(
+                                            onClick = { showMoreMenu = true },
+                                            modifier = Modifier.size(48.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.MoreVert,
+                                                contentDescription = "更多",
+                                                tint = tokens.textSecondary
+                                            )
+                                        }
 
                                     DropdownMenu(
                                         expanded = showMoreMenu,
@@ -1518,6 +1578,7 @@ fun ReaderScreen(
                                                 showBookInfoSheet = true
                                             }
                                         )
+                                    }
                                     }
                                 }
                             }

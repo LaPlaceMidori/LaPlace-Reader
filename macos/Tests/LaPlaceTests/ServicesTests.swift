@@ -622,12 +622,996 @@ final class ServicesTests: XCTestCase {
         XCTAssertFalse(safeStem.contains("#"))
     }
 
+    // MARK: - 9. Unified Sync Protocol: 4-Quadrant State Machine, A<->B Multi-Device, Clock Skew, Non-Business Ops & Safe Pruning
+
+    func testSync4QuadrantsMultiDeviceFlowAndClockSkew() async throws {
+        let server = StatefulMockWebDAVServer(clockOffsetSeconds: -3600) // Server clock is 1 hour BEHIND clients!
+        let config = WebDAVConfig(url: "https://dav.test.local/webdav", username: "alice", enabled: true, remoteBasePath: "anx")
+
+        // Create two independent devices A and B with separate DBs, storage, and external baseline stores
+        let dirA = tempDir.appendingPathComponent("deviceA", isDirectory: true)
+        let dirB = tempDir.appendingPathComponent("deviceB", isDirectory: true)
+        let storageA = AppStoragePaths(baseDirectory: dirA)
+        let storageB = AppStoragePaths(baseDirectory: dirB)
+        try storageA.ensureDirectoriesExist()
+        try storageB.ensureDirectoriesExist()
+
+        let baselineA = InMemorySyncBaselineStore()
+        let baselineB = InMemorySyncBaselineStore()
+        let dbA = DatabaseManager(databaseURL: storageA.databaseFileURL, baselineStore: baselineA)
+        let dbB = DatabaseManager(databaseURL: storageB.databaseFileURL, baselineStore: baselineB)
+        try await dbA.initialize()
+        try await dbB.initialize()
+        defer {
+            Task {
+                await dbA.close()
+                await dbB.close()
+            }
+        }
+
+        // Opening fresh DB must NOT bump user mutation revision
+        XCTAssertEqual(baselineA.currentLocalDataRevision(), 0)
+        XCTAssertEqual(baselineB.currentLocalDataRevision(), 0)
+
+        let syncA = SyncCoordinator(database: dbA, storage: storageA, keychain: keychain, baselineStore: baselineA, transportFactory: { _, _ in server })
+        let syncB = SyncCoordinator(database: dbB, storage: storageB, keychain: keychain, baselineStore: baselineB, transportFactory: { _, _ in server })
+
+        // Empty cloud + empty local in .both -> remoteDatabaseNotFound with full resolved URL
+        do {
+            _ = try await syncA.sync(config: config, direction: .both, trigger: .manual, passwordOverride: "pw")
+            XCTFail("Expected remoteDatabaseNotFound when both local and cloud are empty")
+        } catch SyncError.remoteDatabaseNotFound(let url) {
+            XCTAssertEqual(url, "https://dav.test.local/webdav/anx/database.db")
+        }
+
+        // Device A adds a book + file + cover -> revision increments
+        let bookRepoA = BookRepository(db: dbA)
+        let noteRepoA = NoteRepository(db: dbA)
+        let bookFileA = storageA.filesDirectory.appendingPathComponent("book_a.epub")
+        let coverFileA = storageA.coversDirectory.appendingPathComponent("cover_a.jpg")
+        try Data("epub-content-a".utf8).write(to: bookFileA)
+        try Data("jpg-cover-a".utf8).write(to: coverFileA)
+        let bookA = try await bookRepoA.insert(Book(
+            title: "Device A Book",
+            author: "Author A",
+            filePath: "book_a.epub",
+            coverPath: "cover_a.jpg",
+            fileMd5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ))
+        XCTAssertGreaterThan(baselineA.currentLocalDataRevision(), 0)
+
+        // Device A first sync -> remote 404 -> uploads DB + book + cover
+        let outA1 = try await syncA.sync(config: config, direction: .both, trigger: .manual, passwordOverride: "pw")
+        XCTAssertEqual(outA1.directionExecuted, .upload)
+        XCTAssertEqual(outA1.uploadedFiles, 2) // book + cover
+        let aBaselineAfterUpload = baselineA.loadBaseline()
+        XCTAssertEqual(aBaselineAfterUpload.lastSyncedServerKey, config.serverKey)
+        XCTAssertEqual(aBaselineAfterUpload.lastSyncedLocalRevision, baselineA.currentLocalDataRevision())
+        XCTAssertNotNil(aBaselineAfterUpload.lastSyncedRemoteETag)
+        XCTAssertNotNil(aBaselineAfterUpload.lastSyncedRemoteModified)
+
+        // Device A immediate re-sync (even with -1h server clock skew!) -> Quadrant 3: skip!
+        let outA2 = try await syncA.sync(config: config, direction: .both, trigger: .manual, passwordOverride: "pw")
+        XCTAssertNil(outA2.directionExecuted, "Already in sync must skip DB transfer even with -1h clock skew")
+        XCTAssertTrue(outA2.skippedDueToFreshness)
+
+        // Zero redundant MKCOLs on second sync because directories already exist!
+        let mkcolBefore = await server.mkcolPaths.count
+        _ = try await syncA.sync(config: config, direction: .both, trigger: .manual, passwordOverride: "pw")
+        let mkcolAfter = await server.mkcolPaths.count
+        XCTAssertEqual(mkcolBefore, mkcolAfter, "Sync must not issue MKCOL when remote directories already exist")
+
+        // Device B (empty local library) connects -> Quadrant 1: download!
+        // Also place a remote orphan file to prove `.download` NEVER prunes remote files!
+        await server.seedRemoteFile(path: "anx/data/file/untouched_remote.epub", data: Data("keep".utf8))
+        let outB1 = try await syncB.sync(config: config, direction: .both, trigger: .manual, passwordOverride: "pw", allowPruneOrphans: true)
+        XCTAssertEqual(outB1.directionExecuted, .download)
+        XCTAssertEqual(outB1.prunedRemoteFiles, 0, "Download must NEVER prune remote files!")
+        let remoteStillThere = await server.hasFile(path: "anx/data/file/untouched_remote.epub")
+        XCTAssertTrue(remoteStillThere, "Remote orphan must remain untouched during .download")
+
+        let bookRepoB = BookRepository(db: dbB)
+        let booksOnB = try await bookRepoB.fetchAll()
+        XCTAssertEqual(booksOnB.count, 1)
+        XCTAssertEqual(booksOnB[0].title, "Device A Book")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: storageB.coversDirectory.appendingPathComponent("cover_a.jpg").path))
+
+        // Device B immediately re-syncs (even though local DB file mtime is NOW > server -1h!) -> MUST skip (NO ping-pong re-upload!)
+        let outB2 = try await syncB.sync(config: config, direction: .both, trigger: .manual, passwordOverride: "pw")
+        XCTAssertNil(outB2.directionExecuted, "Device B immediate re-sync after download must skip (zero ping-pong)")
+        XCTAssertTrue(outB2.skippedDueToFreshness)
+
+        // Now switch server clock to +1h AHEAD of clients and have Device A add a note & upload (Quadrant 5)
+        await server.setClockOffsetSeconds(3600)
+        _ = try await noteRepoA.insert(BookNote(
+            bookId: bookA.id,
+            content: "Highlight from Device A",
+            location: "ch1:5",
+            chapter: "Chapter 1"
+        ))
+        let outA3 = try await syncA.sync(config: config, direction: .both, trigger: .manual, passwordOverride: "pw", allowPruneOrphans: true)
+        XCTAssertEqual(outA3.directionExecuted, .upload)
+        // Authoritative upload MAY prune remote orphan
+        XCTAssertEqual(outA3.prunedRemoteFiles, 1)
+
+        // Device B pulls Device A's update cleanly (Quadrant 4: !localChanged && remoteChanged -> download)
+        let outB3 = try await syncB.sync(config: config, direction: .both, trigger: .manual, passwordOverride: "pw")
+        XCTAssertEqual(outB3.directionExecuted, .download)
+        let notesOnB = try await NoteRepository(db: dbB).fetchAll()
+        XCTAssertEqual(notesOnB.count, 1)
+        XCTAssertEqual(notesOnB[0].content, "Highlight from Device A")
+
+        // Device B makes a local edit -> uploads cleanly (Quadrant 5: localChanged && !remoteChanged -> upload)
+        try await bookRepoB.updateReadingProgress(bookId: booksOnB[0].id, position: "ch3:99", percentage: 0.72)
+        let outB4 = try await syncB.sync(config: config, direction: .both, trigger: .manual, passwordOverride: "pw")
+        XCTAssertEqual(outB4.directionExecuted, .upload)
+
+        // Device A pulls Device B's reading progress!
+        let outA4 = try await syncA.sync(config: config, direction: .both, trigger: .manual, passwordOverride: "pw")
+        XCTAssertEqual(outA4.directionExecuted, .download)
+        let updatedBookA = try await bookRepoA.fetch(id: bookA.id)
+        XCTAssertEqual(updatedBookA?.lastReadPosition, "ch3:99")
+        XCTAssertEqual(updatedBookA?.readingPercentage ?? 0, 0.72, accuracy: 0.001)
+
+        // Both sides edit concurrently -> Quadrant 6: conflictRequiresDecision!
+        try await bookRepoA.updateReadingProgress(bookId: bookA.id, position: "ch4:10", percentage: 0.80)
+        _ = try await syncA.sync(config: config, direction: .both, trigger: .manual, passwordOverride: "pw")
+        _ = try await NoteRepository(db: dbB).insert(BookNote(
+            bookId: booksOnB[0].id,
+            content: "Offline note on B",
+            location: "ch2:20",
+            chapter: "Chapter 2"
+        ))
+        do {
+            _ = try await syncB.sync(config: config, direction: .both, trigger: .manual, passwordOverride: "pw")
+            XCTFail("Expected conflictRequiresDecision when both local and remote changed")
+        } catch SyncError.conflictRequiresDecision {
+            let snap = await syncB.currentState()
+            XCTAssertEqual(snap.phase, .conflict)
+        }
+
+        // Resolving conflict with .cancel MUST clear .conflict phase back to .idle
+        let cancelOut = try await syncB.resolveConflict(choice: .cancel, config: config, passwordOverride: "pw")
+        XCTAssertNil(cancelOut.directionExecuted)
+        let stateAfterCancel = await syncB.currentState()
+        XCTAssertEqual(stateAfterCancel.phase, .idle)
+        XCTAssertNil(stateAfterCancel.errorMessage)
+    }
+
+    func testFirstBindConflictServerKeyInvalidationAndTransactionalMergeBoth() async throws {
+        let server = StatefulMockWebDAVServer()
+        let config = WebDAVConfig(url: "https://dav.test.local/webdav", username: "bob", enabled: true, remoteBasePath: "anx")
+
+        let dirA = tempDir.appendingPathComponent("mergeA", isDirectory: true)
+        let dirB = tempDir.appendingPathComponent("mergeB", isDirectory: true)
+        let storageA = AppStoragePaths(baseDirectory: dirA)
+        let storageB = AppStoragePaths(baseDirectory: dirB)
+        try storageA.ensureDirectoriesExist()
+        try storageB.ensureDirectoriesExist()
+
+        let baselineA = InMemorySyncBaselineStore()
+        let baselineB = InMemorySyncBaselineStore()
+        let dbA = DatabaseManager(databaseURL: storageA.databaseFileURL, baselineStore: baselineA)
+        let dbB = DatabaseManager(databaseURL: storageB.databaseFileURL, baselineStore: baselineB)
+        try await dbA.initialize()
+        try await dbB.initialize()
+        defer {
+            Task {
+                await dbA.close()
+                await dbB.close()
+            }
+        }
+
+        let tOld = Date(timeIntervalSince1970: 1_700_000_000)
+        let tNew = Date(timeIntervalSince1970: 1_700_100_000)
+
+        // Seed Device A (will become cloud DB)
+        let gParentA = try await GroupRepository(db: dbA).insert(name: "Fiction", parentId: 0)
+        let gChildA = try await GroupRepository(db: dbA).insert(name: "Sci-Fi", parentId: gParentA.id)
+        try Data("shared-epub".utf8).write(to: storageA.filesDirectory.appendingPathComponent("shared.epub"))
+        try Data("remote-only".utf8).write(to: storageA.filesDirectory.appendingPathComponent("remote_only.epub"))
+
+        let sharedOnA = try await BookRepository(db: dbA).insert(Book(
+            title: "Shared Book (Cloud Newer Title)",
+            author: "Shared Author",
+            description: "Cloud description",
+            filePath: "shared.epub",
+            lastReadPosition: "ch5:10",
+            readingPercentage: 0.85,
+            rating: 4.5,
+            groupId: gChildA.id,
+            fileMd5: "11112222333344445555666677778888",
+            createTime: tOld,
+            updateTime: tNew,
+            lastReadTime: tNew
+        ))
+        let remoteOnlyBook = try await BookRepository(db: dbA).insert(Book(
+            title: "Cloud Only Book",
+            author: "Cloud Author",
+            filePath: "remote_only.epub",
+            groupId: gChildA.id,
+            fileMd5: "99998888777766665555444433332222"
+        ))
+        _ = try await NoteRepository(db: dbA).insert(BookNote(
+            bookId: sharedOnA.id,
+            content: "Cloud newer highlight",
+            location: "ch1:10",
+            chapter: "Ch 1",
+            type: .highlight,
+            createTime: tOld,
+            updateTime: tNew
+        ))
+        _ = try await NoteRepository(db: dbA).insert(BookNote(
+            bookId: remoteOnlyBook.id,
+            content: "Remote book note",
+            location: "ch1:1",
+            chapter: "Ch 1"
+        ))
+        try await ReadingTimeRepository(db: dbA).record(bookId: sharedOnA.id, seconds: 900, date: tNew)
+        let cloudTag = try await TagRepository(db: dbA).upsertTag(name: "CloudTag", colorRGB: 0x123456)
+        try await TagRepository(db: dbA).addTag(tagId: cloudTag.id, toBookId: sharedOnA.id)
+        _ = try await ThemeRepository(db: dbA).insert(ReadTheme(
+            name: "云端护眼主题",
+            backgroundColorHex: "EAE7DC",
+            textColorHex: "2B2B2B",
+            accentColorHex: "007AFF",
+            isDark: false
+        ))
+        try await AIConversationRepository(db: dbA).saveConversation(AIConversation(
+            id: "conv-cloud-1",
+            title: "Cloud AI Chat",
+            bookId: sharedOnA.id,
+            providerId: "openai",
+            model: "gpt-4o",
+            createTime: tOld,
+            updateTime: tNew,
+            messages: [
+                AIMessage(id: "msg-c1", conversationId: "conv-cloud-1", role: .user, content: "Explain chapter 5", timestamp: tOld),
+                AIMessage(id: "msg-c2", conversationId: "conv-cloud-1", role: .assistant, content: "Here is a summary.", timestamp: tNew)
+            ]
+        ))
+
+        let syncA = SyncCoordinator(database: dbA, storage: storageA, keychain: keychain, baselineStore: baselineA, transportFactory: { _, _ in server })
+        _ = try await syncA.sync(config: config, direction: .both, trigger: .manual, passwordOverride: "pw")
+
+        // Seed Device B (independent existing library, NO baseline yet!)
+        try Data("shared-epub".utf8).write(to: storageB.filesDirectory.appendingPathComponent("shared.epub"))
+        try Data("local-only".utf8).write(to: storageB.filesDirectory.appendingPathComponent("local_only.epub"))
+        let sharedOnB = try await BookRepository(db: dbB).insert(Book(
+            title: "Shared Book (Local Older Title)",
+            author: "Shared Author",
+            filePath: "shared.epub",
+            lastReadPosition: "ch1:5",
+            readingPercentage: 0.20,
+            fileMd5: "11112222333344445555666677778888",
+            createTime: tOld,
+            updateTime: tOld,
+            lastReadTime: tOld
+        ))
+        // Force older update_time explicitly on local shared book (since BookRepository.insert stamps updateTime = Date())
+        try await dbB.execute(
+            "UPDATE tb_books SET update_time = ?, last_read_time = ? WHERE id = ?;",
+            arguments: [.from(tOld), .from(tOld), .integer(sharedOnB.id)]
+        )
+        _ = try await BookRepository(db: dbB).insert(Book(
+            title: "Local Only Book",
+            author: "Local Author",
+            filePath: "local_only.epub",
+            fileMd5: "abcdefabcdefabcdefabcdefabcdefab"
+        ))
+        _ = try await NoteRepository(db: dbB).insert(BookNote(
+            bookId: sharedOnB.id,
+            content: "Local stale highlight",
+            location: "ch1:10",
+            chapter: "Ch 1",
+            type: .highlight,
+            createTime: tOld,
+            updateTime: tOld
+        ))
+        _ = try await NoteRepository(db: dbB).insert(BookNote(
+            bookId: sharedOnB.id,
+            content: "Local unique highlight",
+            location: "ch2:30",
+            chapter: "Ch 2",
+            type: .highlight,
+            createTime: tOld,
+            updateTime: tNew
+        ))
+        try await ReadingTimeRepository(db: dbB).record(bookId: sharedOnB.id, seconds: 400, date: tNew)
+        let localTag = try await TagRepository(db: dbB).upsertTag(name: "LocalTag", colorRGB: 0x654321)
+        try await TagRepository(db: dbB).addTag(tagId: localTag.id, toBookId: sharedOnB.id)
+        try await AIConversationRepository(db: dbB).saveConversation(AIConversation(
+            id: "conv-local-1",
+            title: "Local AI Chat",
+            bookId: sharedOnB.id,
+            providerId: "claude",
+            model: "claude-sonnet",
+            createTime: tOld,
+            updateTime: tNew,
+            messages: [
+                AIMessage(id: "msg-l1", conversationId: "conv-local-1", role: .user, content: "Local question", timestamp: tNew)
+            ]
+        ))
+
+        let syncB = SyncCoordinator(database: dbB, storage: storageB, keychain: keychain, baselineStore: baselineB, transportFactory: { _, _ in server })
+
+        // First bind with both sides non-empty -> MUST throw conflictRequiresDecision (never blind overwrite!)
+        do {
+            _ = try await syncB.sync(config: config, direction: .both, trigger: .manual, passwordOverride: "pw")
+            XCTFail("First bind with non-empty local and non-empty cloud MUST require conflict decision")
+        } catch SyncError.conflictRequiresDecision {
+            // Expected!
+        }
+
+        // Resolve via MERGE_BOTH!
+        let mergeOutcome = try await syncB.resolveConflict(choice: .mergeBoth, config: config, passwordOverride: "pw")
+        XCTAssertEqual(mergeOutcome.directionExecuted, .both)
+        XCTAssertTrue(mergeOutcome.mergedFromRemote)
+
+        // Verify ALL merged entities on Device B
+        let mergedBooks = try await BookRepository(db: dbB).fetchAll()
+        XCTAssertEqual(mergedBooks.count, 3, "MERGE_BOTH must keep local-only, cloud-only, and deduplicated shared book")
+        let mergedShared = try XCTUnwrap(mergedBooks.first { $0.fileMd5 == "11112222333344445555666677778888" })
+        XCTAssertEqual(mergedShared.lastReadPosition, "ch5:10", "Newer cloud progress must win")
+        XCTAssertEqual(mergedShared.readingPercentage, 0.85, accuracy: 0.001)
+
+        // Nested groups remapped
+        let mergedGroups = try await GroupRepository(db: dbB).fetchAll()
+        let parentGrp = try XCTUnwrap(mergedGroups.first { $0.name == "Fiction" })
+        let childGrp = try XCTUnwrap(mergedGroups.first { $0.name == "Sci-Fi" })
+        XCTAssertEqual(childGrp.parentId, parentGrp.id)
+
+        // Notes: newer cloud highlight won on same location, local unique highlight preserved!
+        let sharedNotes = try await NoteRepository(db: dbB).fetchNotes(bookId: mergedShared.id)
+        XCTAssertEqual(sharedNotes.count, 2)
+        XCTAssertEqual(sharedNotes.first(where: { $0.location == "ch1:10" })?.content, "Cloud newer highlight")
+        XCTAssertEqual(sharedNotes.first(where: { $0.location == "ch2:30" })?.content, "Local unique highlight")
+
+        // Reading time: max(400, 900) == 900 (idempotent, not 1300!)
+        let mergedSeconds = try await ReadingTimeRepository(db: dbB).totalSeconds(bookId: mergedShared.id)
+        XCTAssertEqual(mergedSeconds, 900)
+
+        // Tags union on shared book
+        let sharedTags = try await TagRepository(db: dbB).fetchTags(forBookId: mergedShared.id)
+        XCTAssertEqual(Set(sharedTags.map(\.name)), ["CloudTag", "LocalTag"])
+
+        // Custom themes union
+        let mergedThemes = try await ThemeRepository(db: dbB).fetchAll()
+        XCTAssertTrue(mergedThemes.contains { $0.name == "云端护眼主题" })
+
+        // AI conversations & messages union
+        let mergedConvs = try await AIConversationRepository(db: dbB).fetchAll()
+        XCTAssertEqual(Set(mergedConvs.map(\.id)), ["conv-cloud-1", "conv-local-1"])
+        let cloudConvOnB = try XCTUnwrap(mergedConvs.first { $0.id == "conv-cloud-1" })
+        XCTAssertEqual(cloudConvOnB.bookId, mergedShared.id)
+        XCTAssertEqual(cloudConvOnB.messages.count, 2)
+
+        // Immediate re-sync on Device B after MERGE_BOTH must skip cleanly!
+        let afterMergeOut = try await syncB.sync(config: config, direction: .both, trigger: .manual, passwordOverride: "pw")
+        XCTAssertNil(afterMergeOut.directionExecuted)
+        XCTAssertTrue(afterMergeOut.skippedDueToFreshness)
+
+        // Switching server key (e.g. different remoteBasePath) invalidates baseline -> triggers first-bind conflict!
+        var otherConfig = config
+        otherConfig.remoteBasePath = "other_folder"
+        // Seed a DB at other_folder/database.db
+        if let existingDBBytes = await server.fileData(path: "anx/database.db") {
+            await server.seedRemoteFile(path: "other_folder/database.db", data: existingDBBytes)
+        }
+        do {
+            _ = try await syncB.sync(config: otherConfig, direction: .both, trigger: .manual, passwordOverride: "pw")
+            XCTFail("Changing serverKey must invalidate stale baseline and require conflict decision")
+        } catch SyncError.conflictRequiresDecision {
+            // Expected!
+        }
+    }
+
+    func testNonBusinessDBOperationsDoNotDirtyRevisionAndSyncPreferencesPersistence() async throws {
+        let suiteName = "com.laplacereader.sync.baseline.test.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = SyncPreferences(defaults: defaults)
+        let testDBURL = tempDir.appendingPathComponent("non_business_test.db")
+        let testDB = DatabaseManager(databaseURL: testDBURL, baselineStore: prefs)
+        try await testDB.initialize()
+
+        // 1. Fresh DB init / seed data must NOT increment localDataRevision
+        XCTAssertEqual(prefs.currentLocalDataRevision(), 0)
+
+        // 2. Real business write increments revision to 1
+        let bookRepo = BookRepository(db: testDB)
+        _ = try await bookRepo.insert(Book(title: "Real Book", filePath: "real.epub"))
+        XCTAssertEqual(prefs.currentLocalDataRevision(), 1)
+
+        // 3. Prepare snapshot, close, re-open (runs initialize + ensureSeedData), checkpointWAL, atomicReplaceDatabase -> ZERO revision bumps!
+        let snapshotURL = tempDir.appendingPathComponent("clean_snapshot.db")
+        try await testDB.prepareConsistentSnapshot(to: snapshotURL)
+        try await testDB.checkpointWAL()
+        await testDB.close()
+
+        let reopenedDB = DatabaseManager(databaseURL: testDBURL, baselineStore: prefs)
+        try await reopenedDB.initialize()
+        try await reopenedDB.checkpointWAL()
+        try await reopenedDB.atomicReplaceDatabase(with: snapshotURL, backupDirectory: storage.backupsDirectory)
+        XCTAssertEqual(prefs.currentLocalDataRevision(), 1, "Re-opening DB, WAL checkpoint, and atomicReplaceDatabase must NOT dirty localDataRevision")
+        await reopenedDB.close()
+
+        // 4. External baseline persistence across SyncPreferences reload + SyncCoordinator.init populates state.lastSyncTime
+        let remoteDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let syncDate = Date(timeIntervalSince1970: 1_750_000_500)
+        prefs.saveBaseline(SyncBaseline(
+            lastSyncedRemoteETag: "etag-persisted",
+            lastSyncedRemoteModified: remoteDate,
+            localDataRevision: 1,
+            lastSyncedLocalRevision: 1,
+            lastSyncedServerKey: "https://dav.example.com|user|anx",
+            lastSyncDate: syncDate
+        ))
+
+        let reloadedPrefs = SyncPreferences(defaults: defaults)
+        let loaded = reloadedPrefs.loadBaseline()
+        XCTAssertEqual(loaded.lastSyncedRemoteETag, "etag-persisted")
+        XCTAssertEqual(loaded.lastSyncedRemoteModified?.timeIntervalSince1970 ?? 0, remoteDate.timeIntervalSince1970, accuracy: 0.001)
+        XCTAssertEqual(loaded.localDataRevision, 1)
+        XCTAssertEqual(loaded.lastSyncedLocalRevision, 1)
+        XCTAssertEqual(loaded.lastSyncedServerKey, "https://dav.example.com|user|anx")
+        XCTAssertEqual(loaded.lastSyncDate?.timeIntervalSince1970 ?? 0, syncDate.timeIntervalSince1970, accuracy: 0.001)
+
+        let coordinator = SyncCoordinator(database: db, storage: storage, keychain: keychain, baselineStore: reloadedPrefs)
+        let initialSnapshot = await coordinator.currentState()
+        XCTAssertEqual(initialSnapshot.lastSyncTime?.timeIntervalSince1970 ?? 0, syncDate.timeIntervalSince1970, accuracy: 0.001)
+    }
+
+    // MARK: - 10. WebDAV XML Parser (200+404 Propstat, href > displayname, Dates) & MKCOL 409 Verification
+
+    func testWebDAVXMLPropstatFilteringHrefPreferenceAndDateFormats() throws {
+        // XML with 200 OK propstat followed by 404 Not Found propstat trying to clear properties,
+        // plus mismatched <displayname>, weak ETag W/"...", single-digit day, and numeric timezone offset!
+        let xml = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <D:multistatus xmlns:D="DAV:">
+          <D:response>
+            <D:href>/dav/anx/data/file/%E4%B8%89%E4%BD%93%20Vol1.epub</D:href>
+            <D:propstat>
+              <D:prop>
+                <D:displayname>Wrong Display Name</D:displayname>
+                <D:getcontentlength>54321</D:getcontentlength>
+                <D:getlastmodified>Mon, 8 Dec 2026 06:15:30 +0800</D:getlastmodified>
+                <D:getetag>W/"etag-abc-123"</D:getetag>
+                <D:resourcetype/>
+              </D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
+            <D:propstat>
+              <D:prop>
+                <D:getlastmodified/>
+                <D:getcontentlength/>
+                <D:getetag/>
+                <D:displayname/>
+              </D:prop>
+              <D:status>HTTP/1.1 404 Not Found</D:status>
+            </D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/dav/anx/database.db</D:href>
+            <D:propstat>
+              <D:prop>
+                <D:getcontentlength>16384</D:getcontentlength>
+                <D:getlastmodified>Tue, 9 Dec 2026 12:00:00 GMT</D:getlastmodified>
+                <D:getetag>"db-etag-2"</D:getetag>
+              </D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
+          </D:response>
+        </D:multistatus>
+        """
+
+        let resources = try WebDAVXMLParser.parseMultistatus(data: Data(xml.utf8), basePath: "/dav")
+        XCTAssertEqual(resources.count, 2)
+
+        let bookRes = resources[0]
+        XCTAssertEqual(bookRes.path, "anx/data/file/三体 Vol1.epub")
+        XCTAssertEqual(bookRes.name, "三体 Vol1.epub", "Must prefer decoded href lastPathComponent over <displayname>")
+        XCTAssertEqual(bookRes.contentLength, 54321, "404 propstat must NOT overwrite 200 OK contentLength")
+        XCTAssertEqual(bookRes.etag, "etag-abc-123", "Weak ETag prefix W/ and quotes must be normalized and preserved")
+        XCTAssertNotNil(bookRes.lastModified, "Single-digit day + numeric offset (+0800) must parse and NOT be wiped by 404 propstat")
+
+        let dbRes = resources[1]
+        XCTAssertEqual(dbRes.name, "database.db")
+        XCTAssertEqual(dbRes.contentLength, 16384)
+        XCTAssertEqual(dbRes.etag, "db-etag-2")
+        XCTAssertNotNil(dbRes.lastModified, "Single-digit day with GMT must parse cleanly")
+    }
+
+    func testWebDAVClientMKCOL409VerifiesExistingDirectory() async throws {
+        final class RequestCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _mkcol = 0
+            private var _propfind = 0
+            func record(method: String) {
+                lock.lock()
+                if method == "MKCOL" { _mkcol += 1 }
+                if method == "PROPFIND" { _propfind += 1 }
+                lock.unlock()
+            }
+            var mkcol: Int { lock.lock(); defer { lock.unlock() }; return _mkcol }
+            var propfind: Int { lock.lock(); defer { lock.unlock() }; return _propfind }
+        }
+
+        let testHost = "mkcol-\(UUID().uuidString.lowercased()).test.local"
+        let counter = RequestCounter()
+
+        MockWebDAVURLProtocol.register(host: testHost) { request in
+            let url = request.url!
+            let method = request.httpMethod ?? "GET"
+            counter.record(method: method)
+
+            if method == "MKCOL" {
+                // Server returns 409 Conflict for both existing dir and missing-parent dir
+                let resp = HTTPURLResponse(url: url, statusCode: 409, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (resp, Data())
+            }
+            if method == "PROPFIND" {
+                if url.path.contains("existing_dir") {
+                    let xml = """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:">
+                      <D:response>
+                        <D:href>\(url.path)</D:href>
+                        <D:propstat>
+                          <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """
+                    let resp = HTTPURLResponse(url: url, statusCode: 207, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    return (resp, Data(xml.utf8))
+                } else {
+                    let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    return (resp, Data())
+                }
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 500, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, Data())
+        }
+        defer { MockWebDAVURLProtocol.unregister(host: testHost) }
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockWebDAVURLProtocol.self]
+        let session = URLSession(configuration: sessionConfig)
+        let client = try WebDAVClient(
+            baseURLString: "https://\(testHost)/dav",
+            username: "u",
+            password: "p",
+            session: session
+        )
+
+        // 1. MKCOL returns 409 -> PROPFIND confirms existing directory -> MUST succeed!
+        try await client.createDirectory(remotePath: "existing_dir", recursive: false)
+        XCTAssertEqual(counter.mkcol, 1)
+        XCTAssertGreaterThanOrEqual(counter.propfind, 1)
+
+        // 2. MKCOL returns 409 -> PROPFIND returns 404 (truly missing parent) -> MUST throw httpError(409)!
+        do {
+            try await client.createDirectory(remotePath: "missing_parent/sub", recursive: false)
+            XCTFail("Expected HTTP 409 error when directory does not actually exist")
+        } catch WebDAVError.httpError(let code, _) {
+            XCTAssertEqual(code, 409)
+        }
+    }
+
+    // MARK: - 11. Smart Remote Base Resolution, Empty remoteBasePath, 404 Full-URL Reporting & testConnectionDetailed
+
+    func testWebDAVSmartPathResolutionEmptyBaseDeduplication404AndDetailedTest() async throws {
+        // 1. Empty remoteBasePath must NOT force "anx"
+        let emptyBase = WebDAVConfig(
+            url: "https://webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader",
+            username: "kagami",
+            enabled: true,
+            remoteBasePath: ""
+        )
+        XCTAssertEqual(emptyBase.effectiveRemoteBasePath, "")
+        XCTAssertEqual(emptyBase.remotePath("database.db"), "database.db")
+        XCTAssertEqual(emptyBase.remotePath("database.tmp.db"), "database.tmp.db")
+        XCTAssertEqual(emptyBase.remotePath("data/file"), "data/file")
+        XCTAssertEqual(emptyBase.remotePath("data/cover"), "data/cover")
+        XCTAssertEqual(
+            emptyBase.resolvedDatabaseURLString,
+            "https://webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader/database.db"
+        )
+
+        let whitespaceSlashBase = WebDAVConfig(
+            url: "https://webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader/",
+            username: "kagami",
+            enabled: true,
+            remoteBasePath: "  /  "
+        )
+        XCTAssertEqual(whitespaceSlashBase.effectiveRemoteBasePath, "")
+        XCTAssertEqual(
+            whitespaceSlashBase.resolvedDatabaseURLString,
+            "https://webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader/database.db"
+        )
+
+        // 2. Trailing-segment deduplication prevents doubling .../LaPlace-Reader/LaPlace-Reader/database.db
+        let dedupSuffix = WebDAVConfig(
+            url: "https://webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader",
+            username: "kagami",
+            enabled: true,
+            remoteBasePath: "LaPlace-Reader"
+        )
+        XCTAssertEqual(dedupSuffix.effectiveRemoteBasePath, "")
+        XCTAssertEqual(
+            dedupSuffix.resolvedDatabaseURLString,
+            "https://webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader/database.db"
+        )
+        XCTAssertEqual(dedupSuffix.serverKey, emptyBase.serverKey)
+
+        let dedupRootEqual = WebDAVConfig(
+            url: "https://webdav.kitazawa.io/anx/",
+            username: "kagami",
+            enabled: true,
+            remoteBasePath: "/anx/"
+        )
+        XCTAssertEqual(dedupRootEqual.effectiveRemoteBasePath, "")
+        XCTAssertEqual(dedupRootEqual.resolvedDatabaseURLString, "https://webdav.kitazawa.io/anx/database.db")
+
+        let dedupPercentEncoded = WebDAVConfig(
+            url: "https://webdav.kitazawa.io/onedrive/%E4%B9%A6%E5%BA%93",
+            username: "kagami",
+            enabled: true,
+            remoteBasePath: "书库"
+        )
+        XCTAssertEqual(dedupPercentEncoded.effectiveRemoteBasePath, "")
+
+        // Partial segment suffix must NOT wrongly deduplicate
+        let nonMatchingPartial = WebDAVConfig(
+            url: "https://webdav.kitazawa.io/onedrive/My-LaPlace-Reader",
+            username: "kagami",
+            enabled: true,
+            remoteBasePath: "LaPlace-Reader"
+        )
+        XCTAssertEqual(nonMatchingPartial.effectiveRemoteBasePath, "LaPlace-Reader")
+        XCTAssertEqual(
+            nonMatchingPartial.resolvedDatabaseURLString,
+            "https://webdav.kitazawa.io/onedrive/My-LaPlace-Reader/LaPlace-Reader/database.db"
+        )
+
+        // 3. 404 full-URL reporting (.both + 0 books -> remoteDatabaseNotFound; .download -> databaseDownloadFailed with full URL; .upload -> emptyLocalLibraryUploadRejected)
+        let server = StatefulMockWebDAVServer()
+        let sync = SyncCoordinator(
+            database: db,
+            storage: storage,
+            keychain: keychain,
+            transportFactory: { _, _ in server }
+        )
+
+        let expectedFullURL = "https://webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader/database.db"
+        do {
+            _ = try await sync.sync(config: dedupSuffix, direction: .both, trigger: .manual, passwordOverride: "pw")
+            XCTFail("Expected remoteDatabaseNotFound when cloud 404 and local has 0 books")
+        } catch let err as SyncError {
+            guard case .remoteDatabaseNotFound(let url) = err else {
+                XCTFail("Expected remoteDatabaseNotFound, got \(err)")
+                return
+            }
+            XCTAssertEqual(url, expectedFullURL)
+            XCTAssertTrue(err.localizedDescription.contains("HTTP 404"))
+            XCTAssertTrue(err.localizedDescription.contains(expectedFullURL))
+        }
+
+        do {
+            _ = try await sync.sync(config: dedupSuffix, direction: .download, trigger: .manual, passwordOverride: "pw")
+            XCTFail("Expected databaseDownloadFailed when cloud 404 on .download")
+        } catch SyncError.databaseDownloadFailed(let detail) {
+            XCTAssertTrue(detail.contains("HTTP 404"))
+            XCTAssertTrue(detail.contains(expectedFullURL))
+        }
+
+        do {
+            _ = try await sync.sync(config: dedupSuffix, direction: .upload, trigger: .manual, passwordOverride: "pw")
+            XCTFail("Expected emptyLocalLibraryUploadRejected on explicit .upload with 0 local books")
+        } catch SyncError.emptyLocalLibraryUploadRejected {
+            // Expected!
+        }
+
+        // 4. testConnectionDetailed before and after DB upload + end-to-end empty/dedup remote path sync
+        let beforeTest = try await sync.testConnectionDetailed(config: dedupSuffix, passwordOverride: "pw")
+        XCTAssertFalse(beforeTest.databaseExists)
+        XCTAssertEqual(beforeTest.resolvedDatabaseURL, expectedFullURL)
+
+        let bookFile = storage.filesDirectory.appendingPathComponent("empty_base.epub")
+        let coverFile = storage.coversDirectory.appendingPathComponent("empty_base.jpg")
+        try Data("book-bytes".utf8).write(to: bookFile)
+        try Data("cover-bytes".utf8).write(to: coverFile)
+        let book = try await BookRepository(db: db).insert(Book(
+            title: "Root Path Book",
+            author: "Tester",
+            filePath: "empty_base.epub",
+            coverPath: "empty_base.jpg"
+        ))
+
+        let uploadOut = try await sync.sync(config: dedupSuffix, direction: .both, trigger: .manual, passwordOverride: "pw")
+        XCTAssertEqual(uploadOut.directionExecuted, .upload)
+        let hasRootDB = await server.hasFile(path: "database.db")
+        let hasRootBook = await server.hasFile(path: "data/file/empty_base.epub")
+        let hasRootCover = await server.hasFile(path: "data/cover/empty_base.jpg")
+        let hasDoubledDB = await server.hasFile(path: "LaPlace-Reader/database.db")
+        XCTAssertTrue(hasRootDB, "Deduplicated/empty remote base must store DB directly at database.db")
+        XCTAssertTrue(hasRootBook, "Deduplicated/empty remote base must store books at data/file/<name>")
+        XCTAssertTrue(hasRootCover, "Deduplicated/empty remote base must store covers at data/cover/<name>")
+        XCTAssertFalse(hasDoubledDB, "Must NOT double LaPlace-Reader/database.db")
+
+        let afterTest = try await sync.testConnectionDetailed(config: emptyBase, passwordOverride: "pw")
+        XCTAssertTrue(afterTest.databaseExists)
+        XCTAssertEqual(afterTest.resolvedDatabaseURL, expectedFullURL)
+
+        // Verify syncStatus and downloadBookOnDemand respect effectiveRemoteBasePath
+        let statuses = try await sync.syncStatus(for: [book], config: dedupSuffix, passwordOverride: "pw")
+        XCTAssertEqual(statuses[book.id], .both)
+
+        try FileManager.default.removeItem(at: bookFile)
+        let downloadedURL = try await sync.downloadBookOnDemand(book, config: emptyBase, passwordOverride: "pw")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: downloadedURL.path))
+
+        // 5. WebDAVClient.testConnection() throws .notFound when root URL itself returns HTTP 404
+        let testHost = "root404-\(UUID().uuidString.lowercased()).test.local"
+        MockWebDAVURLProtocol.register(host: testHost) { request in
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, Data())
+        }
+        defer { MockWebDAVURLProtocol.unregister(host: testHost) }
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [MockWebDAVURLProtocol.self]
+        let client = try WebDAVClient(
+            baseURLString: "https://\(testHost)/missing/path",
+            username: "u",
+            password: "p",
+            session: URLSession(configuration: sessionConfig)
+        )
+        do {
+            try await client.testConnection()
+            XCTFail("Expected WebDAVError.notFound when root PROPFIND returns 404")
+        } catch WebDAVError.notFound(let missing) {
+            XCTAssertTrue(missing.contains("/missing/path"))
+        }
+    }
+
     // MARK: - Helpers
 
     private func parseJSONObject(_ json: String) throws -> [String: Any] {
         let data = try XCTUnwrap(json.data(using: .utf8))
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
+}
+
+// MARK: - Stateful In-Memory WebDAV Server Mock (Multi-Device + Clock Skew + Real SQLite Bytes)
+
+private actor StatefulMockWebDAVServer: WebDAVTransport {
+    struct StoredFile {
+        var data: Data
+        var etag: String
+        var lastModified: Date
+    }
+
+    private var files: [String: StoredFile] = [:]
+    private var directories: Set<String> = []
+    private var etagCounter: Int = 0
+    private var clockOffsetSeconds: TimeInterval
+
+    private(set) var mkcolPaths: [String] = []
+    private(set) var uploadedPaths: [String] = []
+    private(set) var deletedPaths: [String] = []
+
+    init(clockOffsetSeconds: TimeInterval = 0) {
+        self.clockOffsetSeconds = clockOffsetSeconds
+    }
+
+    func setClockOffsetSeconds(_ offset: TimeInterval) {
+        self.clockOffsetSeconds = offset
+    }
+
+    func seedRemoteFile(path: String, data: Data) {
+        let normalized = normalize(path)
+        ensureParentDirs(of: normalized)
+        etagCounter += 1
+        files[normalized] = StoredFile(
+            data: data,
+            etag: "etag-\(etagCounter)",
+            lastModified: Date().addingTimeInterval(clockOffsetSeconds)
+        )
+    }
+
+    func hasFile(path: String) -> Bool {
+        files[normalize(path)] != nil
+    }
+
+    func fileData(path: String) -> Data? {
+        files[normalize(path)]?.data
+    }
+
+    func testConnection() async throws {}
+
+    func readProps(remotePath: String) async throws -> WebDAVPropsLookupResult {
+        let normalized = normalize(remotePath)
+        if let f = files[normalized] {
+            return .found(WebDAVResource(
+                path: normalized,
+                name: (normalized as NSString).lastPathComponent,
+                isDirectory: false,
+                contentLength: Int64(f.data.count),
+                lastModified: f.lastModified,
+                etag: f.etag
+            ))
+        }
+        if directories.contains(normalized) {
+            return .found(WebDAVResource(
+                path: normalized,
+                name: (normalized as NSString).lastPathComponent,
+                isDirectory: true,
+                contentLength: 0,
+                lastModified: Date().addingTimeInterval(clockOffsetSeconds),
+                etag: nil
+            ))
+        }
+        return .notFound
+    }
+
+    func listDirectory(remotePath: String) async throws -> [WebDAVResource] {
+        let prefix = normalize(remotePath)
+        var results: [WebDAVResource] = []
+        for (path, f) in files {
+            let parent = (path as NSString).deletingLastPathComponent
+            if parent == prefix {
+                results.append(WebDAVResource(
+                    path: path,
+                    name: (path as NSString).lastPathComponent,
+                    isDirectory: false,
+                    contentLength: Int64(f.data.count),
+                    lastModified: f.lastModified,
+                    etag: f.etag
+                ))
+            }
+        }
+        return results
+    }
+
+    func createDirectory(remotePath: String, recursive: Bool) async throws {
+        let normalized = normalize(remotePath)
+        mkcolPaths.append(normalized)
+        if recursive {
+            let parts = normalized.split(separator: "/").map(String.init)
+            var current = ""
+            for p in parts {
+                current = current.isEmpty ? p : "\(current)/\(p)"
+                directories.insert(current)
+            }
+        } else {
+            directories.insert(normalized)
+        }
+    }
+
+    func downloadData(remotePath: String) async throws -> Data {
+        let normalized = normalize(remotePath)
+        guard let f = files[normalized] else {
+            throw WebDAVError.notFound(normalized)
+        }
+        return f.data
+    }
+
+    func downloadFile(remotePath: String, to localURL: URL) async throws {
+        let data = try await downloadData(remotePath: remotePath)
+        try FileManager.default.createDirectory(at: localURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: localURL, options: .atomic)
+    }
+
+    func uploadData(_ data: Data, to remotePath: String, contentType: String) async throws {
+        let normalized = normalize(remotePath)
+        ensureParentDirs(of: normalized)
+        etagCounter += 1
+        files[normalized] = StoredFile(
+            data: data,
+            etag: "etag-\(etagCounter)",
+            lastModified: Date().addingTimeInterval(clockOffsetSeconds)
+        )
+        uploadedPaths.append(normalized)
+    }
+
+    func uploadFile(from localURL: URL, to remotePath: String, contentType: String) async throws {
+        let data = try Data(contentsOf: localURL)
+        try await uploadData(data, to: remotePath, contentType: contentType)
+    }
+
+    func move(from sourcePath: String, to destinationPath: String, overwrite: Bool) async throws {
+        let src = normalize(sourcePath)
+        let dst = normalize(destinationPath)
+        guard let item = files.removeValue(forKey: src) else {
+            throw WebDAVError.notFound(src)
+        }
+        ensureParentDirs(of: dst)
+        etagCounter += 1
+        files[dst] = StoredFile(
+            data: item.data,
+            etag: "etag-\(etagCounter)",
+            lastModified: Date().addingTimeInterval(clockOffsetSeconds)
+        )
+    }
+
+    func delete(remotePath: String) async throws {
+        let normalized = normalize(remotePath)
+        files.removeValue(forKey: normalized)
+        deletedPaths.append(normalized)
+    }
+
+    private func normalize(_ path: String) -> String {
+        path.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+    }
+
+    private func ensureParentDirs(of path: String) {
+        let parts = path.split(separator: "/").map(String.init)
+        guard parts.count > 1 else { return }
+        var current = ""
+        for p in parts.dropLast() {
+            current = current.isEmpty ? p : "\(current)/\(p)"
+            directories.insert(current)
+        }
+    }
+}
+
+// MARK: - Scoped URLProtocol Stub for WebDAVClient HTTP-level Tests
+
+private final class MockWebDAVURLProtocol: URLProtocol {
+    typealias Handler = @Sendable (URLRequest) -> (HTTPURLResponse, Data)
+
+    private static let lock = NSLock()
+    private static var handlers: [String: Handler] = [:]
+
+    static func register(host: String, handler: @escaping Handler) {
+        lock.lock()
+        handlers[host.lowercased()] = handler
+        lock.unlock()
+    }
+
+    static func unregister(host: String) {
+        lock.lock()
+        handlers.removeValue(forKey: host.lowercased())
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let host = request.url?.host?.lowercased() else { return false }
+        lock.lock()
+        let exists = handlers[host] != nil
+        lock.unlock()
+        return exists
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let host = request.url?.host?.lowercased() else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        Self.lock.lock()
+        let handler = Self.handlers[host]
+        Self.lock.unlock()
+
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+            return
+        }
+        let (response, data) = handler(request)
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 // MARK: - Deterministic Mock WebDAV Transport for SyncCoordinator Tests

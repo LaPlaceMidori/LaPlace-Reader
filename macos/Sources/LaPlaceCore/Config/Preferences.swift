@@ -221,8 +221,15 @@ public final class ReadingPreferences {
 // MARK: - 3. SyncPreferences
 
 @Observable
-public final class SyncPreferences {
+public final class SyncPreferences: SyncBaselineStore, @unchecked Sendable {
     private let defaults: UserDefaults
+    @ObservationIgnored private let baselineLock = NSLock()
+    @ObservationIgnored private var storedLastSyncedRemoteETag: String?
+    @ObservationIgnored private var storedLastSyncedRemoteModified: Date?
+    @ObservationIgnored private var storedLocalDataRevision: Int64
+    @ObservationIgnored private var storedLastSyncedLocalRevision: Int64
+    @ObservationIgnored private var storedLastSyncedServerKey: String?
+    @ObservationIgnored private var storedLastSyncDate: Date?
 
     public var webDAV: WebDAVConfig {
         didSet { PrefStore.encode(webDAV, forKey: "sync.webDAV", defaults: defaults) }
@@ -241,11 +248,96 @@ public final class SyncPreferences {
     }
     public var lastSyncDate: Date? {
         didSet {
+            baselineLock.lock()
+            storedLastSyncDate = lastSyncDate
             if let lastSyncDate {
                 defaults.set(lastSyncDate.timeIntervalSince1970, forKey: PrefStore.key("sync.lastSyncDate"))
             } else {
                 defaults.removeObject(forKey: PrefStore.key("sync.lastSyncDate"))
             }
+            baselineLock.unlock()
+        }
+    }
+
+    public var lastSyncedRemoteETag: String? {
+        get {
+            baselineLock.lock()
+            defer { baselineLock.unlock() }
+            return storedLastSyncedRemoteETag
+        }
+        set {
+            baselineLock.lock()
+            storedLastSyncedRemoteETag = newValue
+            if let newValue, !newValue.isEmpty {
+                defaults.set(newValue, forKey: PrefStore.key("sync.lastSyncedRemoteETag"))
+            } else {
+                defaults.removeObject(forKey: PrefStore.key("sync.lastSyncedRemoteETag"))
+            }
+            baselineLock.unlock()
+        }
+    }
+
+    public var lastSyncedRemoteModified: Date? {
+        get {
+            baselineLock.lock()
+            defer { baselineLock.unlock() }
+            return storedLastSyncedRemoteModified
+        }
+        set {
+            baselineLock.lock()
+            storedLastSyncedRemoteModified = newValue
+            if let newValue {
+                defaults.set(newValue.timeIntervalSince1970, forKey: PrefStore.key("sync.lastSyncedRemoteModified"))
+            } else {
+                defaults.removeObject(forKey: PrefStore.key("sync.lastSyncedRemoteModified"))
+            }
+            baselineLock.unlock()
+        }
+    }
+
+    public var localDataRevision: Int64 {
+        get {
+            baselineLock.lock()
+            defer { baselineLock.unlock() }
+            return storedLocalDataRevision
+        }
+        set {
+            baselineLock.lock()
+            storedLocalDataRevision = newValue
+            defaults.set(newValue, forKey: PrefStore.key("sync.localDataRevision"))
+            baselineLock.unlock()
+        }
+    }
+
+    public var lastSyncedLocalRevision: Int64 {
+        get {
+            baselineLock.lock()
+            defer { baselineLock.unlock() }
+            return storedLastSyncedLocalRevision
+        }
+        set {
+            baselineLock.lock()
+            storedLastSyncedLocalRevision = newValue
+            defaults.set(newValue, forKey: PrefStore.key("sync.lastSyncedLocalRevision"))
+            baselineLock.unlock()
+        }
+    }
+
+    public var lastSyncedServerKey: String? {
+        get {
+            baselineLock.lock()
+            defer { baselineLock.unlock() }
+            return storedLastSyncedServerKey
+        }
+        set {
+            baselineLock.lock()
+            storedLastSyncedServerKey = newValue
+            if let newValue, !newValue.isEmpty {
+                defaults.set(newValue, forKey: PrefStore.key("sync.lastSyncedServerKey"))
+            } else {
+                defaults.removeObject(forKey: PrefStore.key("sync.lastSyncedServerKey"))
+            }
+            baselineLock.unlock()
         }
     }
 
@@ -256,11 +348,111 @@ public final class SyncPreferences {
         self.syncOnLaunch = defaults.bool(forKey: PrefStore.key("sync.syncOnLaunch"))
         self.syncOnBackground = defaults.object(forKey: PrefStore.key("sync.syncOnBackground")) as? Bool ?? true
         self.showSyncCompletedToast = defaults.object(forKey: PrefStore.key("sync.showSyncCompletedToast")) as? Bool ?? true
-        if let ts = defaults.object(forKey: PrefStore.key("sync.lastSyncDate")) as? TimeInterval {
-            self.lastSyncDate = Date(timeIntervalSince1970: ts)
+
+        let initialLastSync: Date?
+        if let ts = (defaults.object(forKey: PrefStore.key("sync.lastSyncDate")) as? NSNumber)?.doubleValue {
+            initialLastSync = Date(timeIntervalSince1970: ts)
         } else {
-            self.lastSyncDate = nil
+            initialLastSync = nil
         }
+        self.storedLastSyncDate = initialLastSync
+        self.lastSyncDate = initialLastSync
+
+        let storedETag = defaults.string(forKey: PrefStore.key("sync.lastSyncedRemoteETag"))
+        self.storedLastSyncedRemoteETag = (storedETag?.isEmpty == false) ? storedETag : nil
+
+        if let remoteTs = (defaults.object(forKey: PrefStore.key("sync.lastSyncedRemoteModified")) as? NSNumber)?.doubleValue {
+            self.storedLastSyncedRemoteModified = Date(timeIntervalSince1970: remoteTs)
+        } else {
+            self.storedLastSyncedRemoteModified = nil
+        }
+
+        self.storedLocalDataRevision = (defaults.object(forKey: PrefStore.key("sync.localDataRevision")) as? NSNumber)?.int64Value ?? 0
+        self.storedLastSyncedLocalRevision = (defaults.object(forKey: PrefStore.key("sync.lastSyncedLocalRevision")) as? NSNumber)?.int64Value ?? 0
+        let storedServerKey = defaults.string(forKey: PrefStore.key("sync.lastSyncedServerKey"))
+        self.storedLastSyncedServerKey = (storedServerKey?.isEmpty == false) ? storedServerKey : nil
+    }
+
+    // MARK: - SyncBaselineStore
+
+    public func loadBaseline() -> SyncBaseline {
+        baselineLock.lock()
+        defer { baselineLock.unlock() }
+        return SyncBaseline(
+            lastSyncedRemoteETag: storedLastSyncedRemoteETag,
+            lastSyncedRemoteModified: storedLastSyncedRemoteModified,
+            localDataRevision: storedLocalDataRevision,
+            lastSyncedLocalRevision: storedLastSyncedLocalRevision,
+            lastSyncedServerKey: storedLastSyncedServerKey,
+            lastSyncDate: storedLastSyncDate
+        )
+    }
+
+    public func saveBaseline(_ baseline: SyncBaseline) {
+        baselineLock.lock()
+        let cleanedETag = baseline.lastSyncedRemoteETag?.trimmingCharacters(in: .whitespacesAndNewlines)
+        storedLastSyncedRemoteETag = (cleanedETag?.isEmpty == false) ? cleanedETag : nil
+        storedLastSyncedRemoteModified = baseline.lastSyncedRemoteModified
+        // Never regress monotonic localDataRevision if user edited data concurrently while sync was in flight.
+        storedLocalDataRevision = max(storedLocalDataRevision, baseline.localDataRevision)
+        storedLastSyncedLocalRevision = baseline.lastSyncedLocalRevision
+        let cleanedKey = baseline.lastSyncedServerKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        storedLastSyncedServerKey = (cleanedKey?.isEmpty == false) ? cleanedKey : nil
+        storedLastSyncDate = baseline.lastSyncDate
+
+        if let etag = storedLastSyncedRemoteETag {
+            defaults.set(etag, forKey: PrefStore.key("sync.lastSyncedRemoteETag"))
+        } else {
+            defaults.removeObject(forKey: PrefStore.key("sync.lastSyncedRemoteETag"))
+        }
+        if let remoteMod = storedLastSyncedRemoteModified {
+            defaults.set(remoteMod.timeIntervalSince1970, forKey: PrefStore.key("sync.lastSyncedRemoteModified"))
+        } else {
+            defaults.removeObject(forKey: PrefStore.key("sync.lastSyncedRemoteModified"))
+        }
+        defaults.set(storedLocalDataRevision, forKey: PrefStore.key("sync.localDataRevision"))
+        defaults.set(storedLastSyncedLocalRevision, forKey: PrefStore.key("sync.lastSyncedLocalRevision"))
+        if let serverKey = storedLastSyncedServerKey {
+            defaults.set(serverKey, forKey: PrefStore.key("sync.lastSyncedServerKey"))
+        } else {
+            defaults.removeObject(forKey: PrefStore.key("sync.lastSyncedServerKey"))
+        }
+        if let lastSync = storedLastSyncDate {
+            defaults.set(lastSync.timeIntervalSince1970, forKey: PrefStore.key("sync.lastSyncDate"))
+        } else {
+            defaults.removeObject(forKey: PrefStore.key("sync.lastSyncDate"))
+        }
+        let syncedDate = storedLastSyncDate
+        baselineLock.unlock()
+
+        if Thread.isMainThread {
+            if lastSyncDate != syncedDate {
+                lastSyncDate = syncedDate
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.lastSyncDate != syncedDate {
+                    self.lastSyncDate = syncedDate
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    public func incrementLocalDataRevision() -> Int64 {
+        baselineLock.lock()
+        storedLocalDataRevision += 1
+        let next = storedLocalDataRevision
+        defaults.set(next, forKey: PrefStore.key("sync.localDataRevision"))
+        baselineLock.unlock()
+        return next
+    }
+
+    public func currentLocalDataRevision() -> Int64 {
+        baselineLock.lock()
+        defer { baselineLock.unlock() }
+        return storedLocalDataRevision
     }
 }
 

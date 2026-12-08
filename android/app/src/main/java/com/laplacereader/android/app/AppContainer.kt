@@ -29,9 +29,16 @@ import com.laplacereader.services.importexport.LibraryBackupService
 import com.laplacereader.services.network.NetworkClientFactory
 import com.laplacereader.services.notes.NotesExportImportService
 import com.laplacereader.services.search.SearchEngineService
+import com.laplacereader.services.sync.AppPreferencesSyncBaselineStore
+import com.laplacereader.services.sync.SyncConflictInfo
 import com.laplacereader.services.sync.SyncCoordinator
 import com.laplacereader.services.translation.TranslationService
 import com.laplacereader.services.tts.TTSCoordinator
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * Pure manual dependency-injection container holding every `:core` and `:services` component
@@ -107,12 +114,23 @@ class AppContainer(context: Context) {
 
     // MARK: - Sync, TTS, Translation, Search, Notes & Import/Backup
 
+    val applicationScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    val syncBaselineStore: AppPreferencesSyncBaselineStore = AppPreferencesSyncBaselineStore(
+        preferences = preferences
+    ).also { store ->
+        store.attachTo(databaseHelper)
+    }
+
+    val pendingAutomaticSyncConflict: MutableStateFlow<SyncConflictInfo?> = MutableStateFlow(null)
+
     val syncCoordinator: SyncCoordinator = SyncCoordinator(
         dbHelper = databaseHelper,
         storage = storage,
         secretStore = secretStore,
         clientFactory = networkClientFactory,
-        initialLastSyncTimeMillis = preferences.sync.value.lastSyncTime
+        initialLastSyncTimeMillis = preferences.sync.value.lastSyncTime,
+        baselineStore = syncBaselineStore
     )
 
     val ttsCoordinator: TTSCoordinator = TTSCoordinator(
@@ -177,6 +195,7 @@ class AppContainer(context: Context) {
     }
 
     fun release() {
+        runCatching { applicationScope.cancel() }
         runCatching { ttsCoordinator.release() }
         runCatching { databaseHelper.close() }
     }

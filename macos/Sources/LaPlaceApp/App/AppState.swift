@@ -152,6 +152,15 @@ public final class AppState {
     @ObservationIgnored
     public var didApplyLaunchArguments: Bool = false
 
+    @ObservationIgnored
+    private var autoSyncDebounceTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var lastAutoSyncFinishedAt: Date?
+
+    @ObservationIgnored
+    private var resignActiveObserver: NSObjectProtocol?
+
     // MARK: - Init
 
     public init(
@@ -161,7 +170,6 @@ public final class AppState {
     ) {
         self.storage = storage
         self.keychain = keychain
-        self.database = DatabaseManager.makeDefault(storage: storage)
 
         let appearance = AppearancePreferences(defaults: defaults)
         let reading = ReadingPreferences(defaults: defaults)
@@ -172,6 +180,8 @@ public final class AppState {
         let networkPrefs = NetworkPreferences(defaults: defaults)
         let dashboardPrefs = DashboardPreferences(defaults: defaults)
 
+        self.database = DatabaseManager.makeDefault(storage: storage, baselineStore: syncPrefs)
+
         self.appearance = appearance
         self.reading = reading
         self.syncPrefs = syncPrefs
@@ -180,6 +190,7 @@ public final class AppState {
         self.translationPrefs = translationPrefs
         self.networkPrefs = networkPrefs
         self.dashboardPrefs = dashboardPrefs
+        self.syncSnapshot = SyncStateSnapshot(lastSyncTime: syncPrefs.lastSyncDate)
 
         self.bookRepo = BookRepository(db: database)
         self.noteRepo = NoteRepository(db: database)
@@ -214,7 +225,8 @@ public final class AppState {
             storage: storage,
             keychain: keychain,
             sessionFactory: networkFactory,
-            lastSyncTime: syncPrefs.lastSyncDate
+            lastSyncTime: syncPrefs.lastSyncDate,
+            baselineStore: syncPrefs
         )
         self.ttsCoordinator = TTSCoordinator(
             sessionFactory: networkFactory,
@@ -276,6 +288,22 @@ public final class AppState {
                 self?.syncSnapshot = snapshot
             }
         }
+        await database.setUserMutationHandler { [weak self] in
+            Task { @MainActor in
+                self?.scheduleAutoSyncIfNeeded()
+            }
+        }
+        if resignActiveObserver == nil {
+            resignActiveObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.willResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    await self?.triggerBackgroundSyncIfNeeded()
+                }
+            }
+        }
         applyTTSPreferences()
         await aiClient.rateLimiter.updateLimit(aiPrefs.rpmLimit)
         await refreshAll()
@@ -289,7 +317,19 @@ public final class AppState {
     }
 
     public func gracefulShutdown() async {
+        autoSyncDebounceTask?.cancel()
         ttsCoordinator.stop()
+        if syncPrefs.webDAV.enabled
+            && syncPrefs.syncOnBackground
+            && hasUnsyncedLocalChanges
+            && !syncPrefs.webDAV.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !syncSnapshot.isSyncing {
+            _ = try? await syncCoordinator.sync(
+                config: syncPrefs.webDAV,
+                direction: .both,
+                trigger: .background
+            )
+        }
         do {
             try await database.checkpointWAL()
             await database.close()
@@ -416,6 +456,9 @@ public final class AppState {
         Task {
             await refreshBooks()
             await refreshNoteCountsAndReadingTimes()
+            if hasUnsyncedLocalChanges {
+                scheduleAutoSyncIfNeeded(delaySeconds: 2.0)
+            }
         }
     }
 
@@ -538,13 +581,82 @@ public final class AppState {
 
     // MARK: - Sync
 
-    public func triggerSync(direction: SyncDirection = .both, trigger: SyncTrigger = .manual) async {
+    /// True when local user business data has unpushed mutations relative to the last synced baseline.
+    public var hasUnsyncedLocalChanges: Bool {
+        let baseline = syncPrefs.loadBaseline()
+        let currentKey = syncPrefs.webDAV.serverKey
+        if baseline.lastSyncedServerKey != currentKey {
+            return !books.isEmpty || baseline.localDataRevision > 0
+        }
+        return baseline.localDataRevision > baseline.lastSyncedLocalRevision
+    }
+
+    /// Marks local data as mutated after user-initiated restore operations (snapshot/ZIP restore)
+    /// where `atomicReplaceDatabase` itself intentionally skips revision bumps.
+    public func markLocalDataMutated() {
+        _ = syncPrefs.incrementLocalDataRevision()
+        scheduleAutoSyncIfNeeded()
+    }
+
+    /// Schedules a debounced automatic safe `BOTH` sync when `syncPrefs.autoSync` is enabled.
+    public func scheduleAutoSyncIfNeeded(delaySeconds: Double = 2.5) {
+        guard isBootstrapped,
+              syncPrefs.webDAV.enabled,
+              syncPrefs.autoSync,
+              !syncPrefs.webDAV.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+
+        let effectiveDelay: Double
+        if let lastAuto = lastAutoSyncFinishedAt,
+           activeReaderPayload != nil,
+           Date().timeIntervalSince(lastAuto) < 20.0 {
+            effectiveDelay = max(delaySeconds, 20.0 - Date().timeIntervalSince(lastAuto))
+        } else {
+            effectiveDelay = delaySeconds
+        }
+
+        autoSyncDebounceTask?.cancel()
+        autoSyncDebounceTask = Task { @MainActor [weak self] in
+            let nanos = UInt64(max(0.2, effectiveDelay) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled, let self else { return }
+            guard self.syncPrefs.webDAV.enabled, self.syncPrefs.autoSync else { return }
+            if self.syncSnapshot.isSyncing {
+                self.scheduleAutoSyncIfNeeded(delaySeconds: 3.0)
+                return
+            }
+            await self.triggerSync(direction: .both, trigger: .auto)
+        }
+    }
+
+    /// Triggers a safe `BOTH` sync when the app moves to background and local data has unsynced changes.
+    public func triggerBackgroundSyncIfNeeded() async {
+        guard isBootstrapped,
+              syncPrefs.webDAV.enabled,
+              syncPrefs.syncOnBackground,
+              hasUnsyncedLocalChanges,
+              !syncSnapshot.isSyncing,
+              !syncPrefs.webDAV.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        autoSyncDebounceTask?.cancel()
+        await triggerSync(direction: .both, trigger: .background)
+    }
+
+    public func triggerSync(
+        direction: SyncDirection = .both,
+        trigger: SyncTrigger = .manual,
+        passwordOverride: String? = nil
+    ) async {
         guard syncPrefs.webDAV.enabled || trigger == .manual else { return }
         guard !syncPrefs.webDAV.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            showToast(
-                "请先在「设置 → 同步与备份」中配置 WebDAV 地址。",
-                kind: .warning
-            )
+            if trigger == .manual {
+                showToast(
+                    "请先在「设置 → 同步与备份」中配置 WebDAV 地址。",
+                    kind: .warning
+                )
+            }
             return
         }
 
@@ -552,12 +664,17 @@ public final class AppState {
             let outcome = try await syncCoordinator.sync(
                 config: syncPrefs.webDAV,
                 direction: direction,
-                trigger: trigger
+                trigger: trigger,
+                passwordOverride: passwordOverride
             )
             syncPrefs.lastSyncDate = outcome.completedAt
+            if trigger == .auto {
+                lastAutoSyncFinishedAt = outcome.completedAt
+            }
+            await bumpCoverCache(for: nil)
             await refreshAll()
             await refreshSyncStatuses(checkRemote: true)
-            if syncPrefs.showSyncCompletedToast || trigger == .manual {
+            if trigger == .manual || (syncPrefs.showSyncCompletedToast && !outcome.skippedDueToFreshness) {
                 let msg: String
                 if outcome.skippedDueToFreshness {
                     msg = "云端已是最新状态"
@@ -568,9 +685,67 @@ public final class AppState {
             }
         } catch SyncError.conflictRequiresDecision(let local, let remote) {
             pendingSyncConflict = SyncConflictPrompt(localModified: local, remoteModified: remote)
+        } catch SyncError.remoteDatabaseNotFound(let url) {
+            if trigger == .manual {
+                showToast(SyncError.remoteDatabaseNotFound(url: url).localizedDescription, kind: .error)
+            } else {
+                await syncCoordinator.clearTransientError()
+                await AppLogger.shared.warning("自动同步未在云端找到数据库（HTTP 404）：\(url)", category: "同步")
+            }
+        } catch SyncError.emptyLocalLibraryUploadRejected {
+            if trigger == .manual {
+                showToast(SyncError.emptyLocalLibraryUploadRejected.localizedDescription, kind: .error)
+            } else {
+                await syncCoordinator.clearTransientError()
+                await AppLogger.shared.info("自动同步已跳过空库上传保护。", category: "同步")
+            }
+        } catch SyncError.alreadySyncing {
+            if trigger == .manual {
+                showToast(SyncError.alreadySyncing.localizedDescription, kind: .warning)
+            }
+        } catch {
+            if trigger == .manual {
+                showToast(error.localizedDescription, kind: .error)
+            }
+            await AppLogger.shared.error("云同步失败：\(error.localizedDescription)", category: "同步")
+        }
+    }
+
+    public func resolveSyncConflict(
+        _ choice: SyncConflictChoice,
+        passwordOverride: String? = nil
+    ) async {
+        pendingSyncConflict = nil
+        do {
+            let outcome = try await syncCoordinator.resolveConflict(
+                choice: choice,
+                config: syncPrefs.webDAV,
+                passwordOverride: passwordOverride
+            )
+            if choice == .cancel {
+                return
+            }
+            syncPrefs.lastSyncDate = outcome.completedAt
+            await bumpCoverCache(for: nil)
+            await refreshAll()
+            await refreshSyncStatuses(checkRemote: true)
+            let msg: String
+            switch choice {
+            case .mergeBoth:
+                msg = "智能合并同步完成（上传 \(outcome.uploadedFiles)，下载 \(outcome.downloadedFiles)）"
+            case .useLocal:
+                msg = "已以本地为准上传（上传 \(outcome.uploadedFiles)）"
+            case .useRemote:
+                msg = "已以云端为准下载（下载 \(outcome.downloadedFiles)）"
+            case .cancel:
+                msg = ""
+            }
+            if !msg.isEmpty {
+                showToast(msg, kind: .success)
+            }
         } catch {
             showToast(error.localizedDescription, kind: .error)
-            await AppLogger.shared.error("云同步失败：\(error.localizedDescription)", category: "同步")
+            await AppLogger.shared.error("同步冲突处理失败：\(error.localizedDescription)", category: "同步")
         }
     }
 

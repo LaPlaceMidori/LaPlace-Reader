@@ -545,19 +545,27 @@ public struct SelectionContextPopover: View {
                 ScrollView(.vertical, showsIndicators: true) {
                     translatedTextView
                 }
-                .frame(maxHeight: 176)
             }
+            .frame(maxHeight: translateProvider == .ai ? 240 : 176)
             .background(translationCardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         }
     }
 
+    @ViewBuilder
     private var translatedTextView: some View {
-        Text(translatedText)
-            .font(.system(size: 14))
-            .lineSpacing(4)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(Theme.Space.m)
+        Group {
+            if translateProvider == .ai {
+                LPMarkdownView(markdown: translatedText, fontSize: 13.5, selectable: true)
+            } else {
+                Text(translatedText)
+                    .font(.system(size: 14))
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(Theme.Space.m)
     }
 
     private var translationCardBackground: some View {

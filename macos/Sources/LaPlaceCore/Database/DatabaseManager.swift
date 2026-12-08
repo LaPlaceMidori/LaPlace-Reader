@@ -133,7 +133,7 @@ public final class SQLiteConnection {
     private var db: OpaquePointer?
     public let path: String
 
-    init(path: String, readOnly: Bool = false) throws {
+    public init(path: String, readOnly: Bool = false) throws {
         self.path = path
         var handle: OpaquePointer?
         let flags: Int32 = readOnly
@@ -296,13 +296,48 @@ public actor DatabaseManager {
 
     public let databaseURL: URL
     private var connection: SQLiteConnection?
+    private var baselineStore: (any SyncBaselineStore)?
+    private var onUserDataMutated: (@Sendable () -> Void)?
+    private var lastUserMutationDate: Date?
 
-    public init(databaseURL: URL) {
+    public init(
+        databaseURL: URL,
+        baselineStore: (any SyncBaselineStore)? = nil,
+        onUserDataMutated: (@Sendable () -> Void)? = nil
+    ) {
         self.databaseURL = databaseURL
+        self.baselineStore = baselineStore
+        self.onUserDataMutated = onUserDataMutated
     }
 
-    public static func makeDefault(storage: AppStoragePaths = .shared) -> DatabaseManager {
-        DatabaseManager(databaseURL: storage.databaseFileURL)
+    public static func makeDefault(
+        storage: AppStoragePaths = .shared,
+        baselineStore: (any SyncBaselineStore)? = nil,
+        onUserDataMutated: (@Sendable () -> Void)? = nil
+    ) -> DatabaseManager {
+        DatabaseManager(
+            databaseURL: storage.databaseFileURL,
+            baselineStore: baselineStore,
+            onUserDataMutated: onUserDataMutated
+        )
+    }
+
+    public func setBaselineStore(_ store: (any SyncBaselineStore)?) {
+        self.baselineStore = store
+    }
+
+    public func setUserMutationHandler(_ handler: (@Sendable () -> Void)?) {
+        self.onUserDataMutated = handler
+    }
+
+    public func latestUserMutationDate() -> Date? {
+        lastUserMutationDate
+    }
+
+    private func recordUserMutation() {
+        lastUserMutationDate = Date()
+        _ = baselineStore?.incrementLocalDataRevision()
+        onUserDataMutated?()
     }
 
     public func initialize() throws {
@@ -311,7 +346,10 @@ public actor DatabaseManager {
         try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
 
         let conn = try SQLiteConnection(path: databaseURL.path, readOnly: false)
-        try conn.executeRaw("PRAGMA journal_mode = WAL;")
+        let currentJournalMode = try conn.queryOne("PRAGMA journal_mode;")?.string("journal_mode")?.lowercased()
+        if currentJournalMode != "wal" {
+            try conn.executeRaw("PRAGMA journal_mode = WAL;")
+        }
         try conn.executeRaw("PRAGMA foreign_keys = ON;")
         try conn.executeRaw("PRAGMA synchronous = NORMAL;")
         try conn.executeRaw("PRAGMA busy_timeout = 5000;")
@@ -345,23 +383,44 @@ public actor DatabaseManager {
         return try conn.queryOne(sql, arguments: arguments)
     }
 
-    public func execute(_ sql: String, arguments: [SQLiteValue] = []) throws {
+    public func execute(
+        _ sql: String,
+        arguments: [SQLiteValue] = [],
+        recordsUserMutation: Bool = true
+    ) throws {
         let conn = try requireConnection()
         try conn.execute(sql, arguments: arguments)
+        if recordsUserMutation {
+            recordUserMutation()
+        }
     }
 
     @discardableResult
-    public func insert(_ sql: String, arguments: [SQLiteValue] = []) throws -> Int64 {
+    public func insert(
+        _ sql: String,
+        arguments: [SQLiteValue] = [],
+        recordsUserMutation: Bool = true
+    ) throws -> Int64 {
         let conn = try requireConnection()
-        return try conn.insert(sql, arguments: arguments)
+        let rowId = try conn.insert(sql, arguments: arguments)
+        if recordsUserMutation {
+            recordUserMutation()
+        }
+        return rowId
     }
 
-    public func inTransaction<T: Sendable>(_ body: (SQLiteConnection) throws -> T) throws -> T {
+    public func inTransaction<T: Sendable>(
+        recordsUserMutation: Bool = true,
+        _ body: (SQLiteConnection) throws -> T
+    ) throws -> T {
         let conn = try requireConnection()
         try conn.executeRaw("BEGIN IMMEDIATE TRANSACTION;")
         do {
             let result = try body(conn)
             try conn.executeRaw("COMMIT;")
+            if recordsUserMutation {
+                recordUserMutation()
+            }
             return result
         } catch {
             try? conn.executeRaw("ROLLBACK;")
@@ -694,14 +753,17 @@ public actor DatabaseManager {
     }
 
     private func ensureSeedData(_ conn: SQLiteConnection) throws {
-        let now = ISO8601DateHelper.string(from: Date())
-        try conn.execute(
-            """
-            INSERT OR IGNORE INTO tb_groups (id, name, parent_id, is_deleted, create_time, update_time)
-            VALUES (0, 'Root', NULL, 0, ?, ?);
-            """,
-            arguments: [.text(now), .text(now)]
-        )
+        let hasRootGroup = (try conn.queryOne("SELECT 1 AS ok FROM tb_groups WHERE id = 0 LIMIT 1;")?.int("ok") ?? 0) == 1
+        if !hasRootGroup {
+            let now = ISO8601DateHelper.string(from: Date())
+            try conn.execute(
+                """
+                INSERT OR IGNORE INTO tb_groups (id, name, parent_id, is_deleted, create_time, update_time)
+                VALUES (0, 'Root', NULL, 0, ?, ?);
+                """,
+                arguments: [.text(now), .text(now)]
+            )
+        }
 
         let themeCount = try conn.queryOne("SELECT COUNT(*) AS cnt FROM tb_themes;")?.int("cnt") ?? 0
         if themeCount == 0 {

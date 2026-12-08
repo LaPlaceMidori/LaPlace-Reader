@@ -219,11 +219,6 @@ public struct BookshelfView: View {
 
     public var body: some View {
         content
-            .onChange(of: appState.newFolderTrigger) { _, _ in
-                createFolderParentId = appState.activeGroupId
-                newFolderName = ""
-                showCreateFolderAlert = true
-            }
             .sheet(item: $detailBook) { book in
                 BookDetailSheet(appState: appState, book: book, onOpenBook: onOpenBook)
             }

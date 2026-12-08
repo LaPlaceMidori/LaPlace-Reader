@@ -3,11 +3,13 @@ package com.laplacereader.android.ui.settings
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -21,11 +23,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MergeType
+import androidx.compose.material.icons.rounded.CheckCircleOutline
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.MoveToInbox
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.SaveAlt
@@ -51,6 +56,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.laplacereader.android.designsystem.BookCoverImageCache
+import com.laplacereader.android.designsystem.LaPlaceCard
 import com.laplacereader.android.designsystem.LaPlaceConfirmDialog
 import com.laplacereader.android.designsystem.LaPlaceListRow
 import com.laplacereader.android.designsystem.LaPlaceModalSheet
@@ -73,12 +79,12 @@ import com.laplacereader.core.model.TTSBackendType
 import com.laplacereader.core.model.TranslationConfig
 import com.laplacereader.core.model.TranslationServiceType
 import com.laplacereader.core.model.WebDAVConfig
+import com.laplacereader.services.sync.SyncCoordinator
 import com.laplacereader.services.sync.SyncError
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.net.URI
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -260,34 +266,104 @@ internal fun SyncAndBackupSettingsPane(deps: SettingsDependencies) {
                 )
             }
 
+            if (syncSummary.status == SyncStatus.FAILED && !syncSummary.errorMessage.isNullOrBlank()) {
+                val dangerColor = tokens.resolveTint(tokens.danger)
+                LaPlaceCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = if (tokens.isEInk) {
+                        tokens.surfaceCanvas
+                    } else {
+                        tokens.danger.copy(alpha = 0.10f)
+                    },
+                    border = BorderStroke(
+                        width = if (tokens.isEInk) 1.25.dp else 1.dp,
+                        color = if (tokens.isEInk) tokens.hairline else dangerColor.copy(alpha = 0.35f)
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = dangerColor,
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .size(18.dp)
+                        )
+                        Text(
+                            text = syncSummary.errorMessage.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = dangerColor,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            fun runManualSync(direction: SyncDirection) {
+                if (!isConfigured) {
+                    showWebDavSheet = true
+                    return
+                }
+                scope.launch {
+                    try {
+                        val outcome = deps.syncCoordinator.sync(
+                            config = syncPrefs.webDAV,
+                            direction = direction,
+                            trigger = SyncTrigger.MANUAL,
+                            passwordOverride = webdavPassword.takeIf { it.isNotEmpty() }
+                        )
+                        if (outcome.directionExecuted == SyncDirection.DOWNLOAD ||
+                            outcome.downloadedFiles > 0 ||
+                            outcome.mergedFromRemote
+                        ) {
+                            BookCoverImageCache.clear()
+                        }
+                        deps.onLibraryMutated?.invoke()
+                        val msg = when {
+                            outcome.skippedDueToFreshness -> "已是最新"
+                            outcome.mergedFromRemote -> "已合并同步"
+                            else -> "同步完成"
+                        }
+                        toast.success(msg)
+                    } catch (conflict: SyncError.ConflictRequiresDecision) {
+                        conflictDetail = conflict.localModifiedMillis to conflict.remoteModifiedMillis
+                    } catch (e: Throwable) {
+                        toast.error(e.message ?: "同步失败")
+                    }
+                }
+            }
+
             SettingsTonalPillButton(
                 text = "立即同步",
                 icon = Icons.Rounded.Sync,
                 loading = syncSummary.isSyncing,
-                onClick = {
-                    if (!isConfigured) {
-                        showWebDavSheet = true
-                        return@SettingsTonalPillButton
-                    }
-                    scope.launch {
-                        try {
-                            val outcome = deps.syncCoordinator.sync(
-                                config = syncPrefs.webDAV,
-                                direction = SyncDirection.BOTH,
-                                trigger = SyncTrigger.MANUAL,
-                                passwordOverride = webdavPassword.takeIf { it.isNotEmpty() }
-                            )
-                            deps.preferences.updateSync { it.copy(lastSyncTime = outcome.completedAtMillis) }
-                            deps.onLibraryMutated?.invoke()
-                            toast.success("同步完成")
-                        } catch (conflict: SyncError.ConflictRequiresDecision) {
-                            conflictDetail = conflict.localModifiedMillis to conflict.remoteModifiedMillis
-                        } catch (e: Throwable) {
-                            toast.error(e.message ?: "同步失败")
-                        }
-                    }
-                }
+                onClick = { runManualSync(SyncDirection.BOTH) }
             )
+
+            if (isConfigured) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SettingsOutlinedPillButton(
+                        text = "仅上传",
+                        icon = Icons.Rounded.CloudUpload,
+                        enabled = !syncSummary.isSyncing,
+                        onClick = { runManualSync(SyncDirection.UPLOAD) }
+                    )
+                    SettingsOutlinedPillButton(
+                        text = "仅下载",
+                        icon = Icons.Rounded.CloudDownload,
+                        enabled = !syncSummary.isSyncing,
+                        onClick = { runManualSync(SyncDirection.DOWNLOAD) }
+                    )
+                }
+            }
         }
 
         // 设置行
@@ -458,9 +534,16 @@ internal fun SyncAndBackupSettingsPane(deps: SettingsDependencies) {
                         )
                         conflictDetail = null
                         if (choice != SyncConflictChoice.CANCEL) {
-                            deps.preferences.updateSync { it.copy(lastSyncTime = outcome.completedAtMillis) }
+                            if (outcome.directionExecuted == SyncDirection.DOWNLOAD ||
+                                outcome.downloadedFiles > 0 ||
+                                outcome.mergedFromRemote ||
+                                choice == SyncConflictChoice.USE_REMOTE ||
+                                choice == SyncConflictChoice.MERGE_BOTH
+                            ) {
+                                BookCoverImageCache.clear()
+                            }
                             deps.onLibraryMutated?.invoke()
-                            toast.success("同步完成")
+                            toast.success(if (choice == SyncConflictChoice.MERGE_BOTH) "已合并同步" else "同步完成")
                         }
                     } catch (e: Throwable) {
                         toast.error(e.message ?: "处理失败")
@@ -491,6 +574,7 @@ internal fun SyncAndBackupSettingsPane(deps: SettingsDependencies) {
                         )
                         res.restoredPreferences?.let { deps.preferences.applyBackupSnapshot(it) }
                         BookCoverImageCache.clear()
+                        deps.databaseHelper.recordUserMutation()
                         snapshotTick++
                         deps.onLibraryMutated?.invoke()
                         toast.success("已恢复书库")
@@ -516,6 +600,8 @@ internal fun SyncAndBackupSettingsPane(deps: SettingsDependencies) {
                     runCatching {
                         deps.databaseHelper.atomicReplaceDatabase(snapFile, deps.storage.backupsDirectory)
                     }.onSuccess {
+                        BookCoverImageCache.clear()
+                        deps.databaseHelper.recordUserMutation()
                         snapshotTick++
                         deps.onLibraryMutated?.invoke()
                         toast.success("已恢复快照")
@@ -529,6 +615,12 @@ internal fun SyncAndBackupSettingsPane(deps: SettingsDependencies) {
     }
 }
 
+private data class WebDavTestFeedback(
+    val message: String,
+    val isError: Boolean = false,
+    val isWarning: Boolean = false
+)
+
 @Composable
 private fun WebDavEditorSheet(
     deps: SettingsDependencies,
@@ -537,6 +629,7 @@ private fun WebDavEditorSheet(
     onSaved: (WebDAVConfig, String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val tokens = LocalLaPlaceTokens.current
     val toast = LocalToastController.current
     val scope = rememberCoroutineScope()
 
@@ -545,6 +638,19 @@ private fun WebDavEditorSheet(
     var draftPassword by remember(initialPassword) { mutableStateOf(initialPassword) }
     var draftBasePath by remember(initialConfig) { mutableStateOf(initialConfig.remoteBasePath) }
     var isTesting by remember { mutableStateOf(false) }
+    var testFeedback by remember(initialConfig) { mutableStateOf<WebDavTestFeedback?>(null) }
+
+    val previewConfig = remember(initialConfig, draftUrl, draftUser, draftBasePath) {
+        initialConfig.copy(
+            url = draftUrl.trim(),
+            username = draftUser.trim(),
+            remoteBasePath = draftBasePath.trim(),
+            enabled = draftUrl.trim().isNotEmpty()
+        )
+    }
+    val previewDatabaseUrl = remember(previewConfig) {
+        SyncCoordinator.resolveFullRemoteUrl(previewConfig, "database.db")
+    }
 
     LaPlaceModalSheet(
         onDismissRequest = onDismiss,
@@ -559,26 +665,96 @@ private fun WebDavEditorSheet(
         ) {
             SettingsOutlinedField(
                 value = draftUrl,
-                onValueChange = { draftUrl = it },
+                onValueChange = {
+                    draftUrl = it
+                    testFeedback = null
+                },
                 label = "服务器",
                 placeholder = "https://dav.jianguoyun.com/dav/"
             )
             SettingsOutlinedField(
                 value = draftUser,
-                onValueChange = { draftUser = it },
+                onValueChange = {
+                    draftUser = it
+                    testFeedback = null
+                },
                 label = "用户名"
             )
             SettingsSecretOutlinedField(
                 value = draftPassword,
-                onValueChange = { draftPassword = it },
+                onValueChange = {
+                    draftPassword = it
+                    testFeedback = null
+                },
                 label = "密码"
             )
             SettingsOutlinedField(
                 value = draftBasePath,
-                onValueChange = { draftBasePath = it },
+                onValueChange = {
+                    draftBasePath = it
+                    testFeedback = null
+                },
                 label = "目录",
-                placeholder = "anx"
+                placeholder = "留空则直接使用服务器地址"
             )
+
+            if (previewDatabaseUrl.isNotEmpty()) {
+                Text(
+                    text = "同步地址：$previewDatabaseUrl",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.textSecondary,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            val activeFeedback = testFeedback
+            if (activeFeedback != null) {
+                val baseColor = when {
+                    activeFeedback.isError -> tokens.danger
+                    activeFeedback.isWarning -> tokens.warning
+                    else -> tokens.success
+                }
+                val tintColor = tokens.resolveTint(baseColor)
+                val feedbackIcon = when {
+                    activeFeedback.isError -> Icons.Rounded.ErrorOutline
+                    activeFeedback.isWarning -> Icons.Rounded.Info
+                    else -> Icons.Rounded.CheckCircleOutline
+                }
+                LaPlaceCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = if (tokens.isEInk) {
+                        tokens.surfaceCanvas
+                    } else {
+                        baseColor.copy(alpha = 0.10f)
+                    },
+                    border = BorderStroke(
+                        width = if (tokens.isEInk) 1.25.dp else 1.dp,
+                        color = if (tokens.isEInk) tokens.hairline else tintColor.copy(alpha = 0.35f)
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            imageVector = feedbackIcon,
+                            contentDescription = null,
+                            tint = tintColor,
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .size(18.dp)
+                        )
+                        Text(
+                            text = activeFeedback.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tintColor,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
 
             Row(
                 modifier = Modifier
@@ -593,20 +769,31 @@ private fun WebDavEditorSheet(
                     onClick = {
                         scope.launch {
                             isTesting = true
+                            testFeedback = null
                             try {
                                 val candidate = initialConfig.copy(
                                     url = draftUrl.trim(),
                                     username = draftUser.trim(),
-                                    remoteBasePath = draftBasePath.trim().ifEmpty { "anx" },
+                                    remoteBasePath = draftBasePath.trim(),
                                     enabled = true
                                 )
-                                deps.syncCoordinator.testConnection(
+                                val result = deps.syncCoordinator.testConnectionDetailed(
                                     config = candidate,
                                     passwordOverride = draftPassword.takeIf { it.isNotEmpty() }
                                 )
-                                toast.success("连接正常")
+                                if (result.databaseExists) {
+                                    val msg = "连接正常，已检测到云端书库"
+                                    testFeedback = WebDavTestFeedback(message = msg)
+                                    toast.success(msg)
+                                } else {
+                                    val msg = "连接正常，该路径尚无书库（${result.resolvedDatabaseUrl}）"
+                                    testFeedback = WebDavTestFeedback(message = msg, isWarning = true)
+                                    toast.warning("连接正常，该路径尚无书库")
+                                }
                             } catch (e: Throwable) {
-                                toast.error(e.message ?: "连接失败")
+                                val errMsg = e.message ?: "连接失败"
+                                testFeedback = WebDavTestFeedback(message = errMsg, isError = true)
+                                toast.error(errMsg)
                             } finally {
                                 isTesting = false
                             }
@@ -620,7 +807,7 @@ private fun WebDavEditorSheet(
                         val updated = initialConfig.copy(
                             url = cleanedUrl,
                             username = draftUser.trim(),
-                            remoteBasePath = draftBasePath.trim().ifEmpty { "anx" },
+                            remoteBasePath = draftBasePath.trim(),
                             enabled = cleanedUrl.isNotEmpty()
                         )
                         onSaved(updated, draftPassword)
@@ -632,7 +819,7 @@ private fun WebDavEditorSheet(
 }
 
 @Composable
-private fun SyncConflictDialog(
+internal fun SyncConflictDialog(
     localModifiedMillis: Long,
     remoteModifiedMillis: Long,
     isResolving: Boolean,
@@ -695,13 +882,6 @@ private fun SyncConflictDialog(
 }
 
 private fun webdavShortSubtitle(config: WebDAVConfig): String {
-    val rawUrl = config.url.trim()
-    if (rawUrl.isEmpty()) return "未配置"
-    val host = runCatching { URI(rawUrl).host }.getOrNull()?.lowercase(Locale.ROOT).orEmpty()
-    return when {
-        host.contains("jianguoyun") -> "坚果云"
-        host.contains("nextcloud") -> "Nextcloud"
-        host.isNotBlank() -> host
-        else -> "已配置"
-    }
+    val endpoint = SyncCoordinator.formatDisplayEndpoint(config)
+    return endpoint.ifBlank { "未配置" }
 }

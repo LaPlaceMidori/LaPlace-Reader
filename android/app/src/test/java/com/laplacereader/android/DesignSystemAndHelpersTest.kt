@@ -1,6 +1,10 @@
 package com.laplacereader.android
 
 import androidx.compose.ui.graphics.Color
+import com.laplace.ui.patterns.LaPlaceInlineSpan
+import com.laplace.ui.patterns.LaPlaceMarkdownBlock
+import com.laplace.ui.patterns.parseLaPlaceMarkdown
+import com.laplace.ui.patterns.toPlainText
 import com.laplacereader.android.designsystem.LaPlacePalettes
 import com.laplacereader.android.designsystem.buildLaPlaceColorScheme
 import com.laplacereader.android.designsystem.buildLaPlaceTokens
@@ -137,5 +141,34 @@ class DesignSystemAndHelpersTest {
         assertEquals(Color(0xFF111111), eInkTokens.accent)
         assertEquals(Color(0xFF111111), eInkTokens.hairline)
         assertEquals(Color(0xFF111111), eInkTokens.resolveTint(Color(0xFFE5484D)))
+    }
+
+    @Test
+    fun sharedMarkdownParserHandlesReaderRegressions() {
+        val md = """
+            ##### 第五级小节
+            ###### 第六级附注
+            今天是 **12 月 6 日，星期日**。
+
+            | 章节 | 要点 |
+            |---|---|
+            | 第一章 | **核心论点**与`引文` |
+        """.trimIndent()
+
+        val blocks = parseLaPlaceMarkdown(md)
+        assertEquals(4, blocks.size)
+        assertEquals(5, (blocks[0] as LaPlaceMarkdownBlock.Heading).level)
+        assertEquals(6, (blocks[1] as LaPlaceMarkdownBlock.Heading).level)
+
+        val para = blocks[2] as LaPlaceMarkdownBlock.Paragraph
+        assertEquals("今天是 12 月 6 日，星期日。", para.spans.toPlainText())
+        assertTrue(para.spans.any { it is LaPlaceInlineSpan.Bold })
+
+        val table = blocks[3] as LaPlaceMarkdownBlock.Table
+        assertEquals(listOf("章节", "要点"), table.headers)
+        val cellSpans = table.rowSpans[0][1]
+        assertEquals("核心论点与引文", cellSpans.toPlainText())
+        assertTrue(cellSpans.any { it is LaPlaceInlineSpan.Bold })
+        assertTrue(cellSpans.any { it is LaPlaceInlineSpan.Code })
     }
 }

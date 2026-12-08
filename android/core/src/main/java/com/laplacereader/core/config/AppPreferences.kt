@@ -217,7 +217,12 @@ data class SyncSettings(
     val syncOnLaunch: Boolean = false,
     val syncOnBackground: Boolean = true,
     val showSyncCompletedToast: Boolean = true,
-    val lastSyncTime: Long? = null
+    val lastSyncTime: Long? = null,
+    val lastSyncedRemoteETag: String? = null,
+    val lastSyncedRemoteModifiedMillis: Long? = null,
+    val localDataRevision: Long = 0L,
+    val lastSyncedLocalRevision: Long = 0L,
+    val lastSyncedServerKey: String? = null
 )
 
 @Serializable
@@ -315,6 +320,8 @@ class AppPreferences(private val storage: KeyValueStorage) {
     private val _tts = MutableStateFlow(loadSection(KEY_TTS, TTSSettings()))
     val tts: StateFlow<TTSSettings> = _tts.asStateFlow()
 
+    private val syncUpdateLock = Any()
+
     private val _sync = MutableStateFlow(loadSection(KEY_SYNC, SyncSettings()))
     val sync: StateFlow<SyncSettings> = _sync.asStateFlow()
 
@@ -363,9 +370,11 @@ class AppPreferences(private val storage: KeyValueStorage) {
     }
 
     fun updateSync(transform: (SyncSettings) -> SyncSettings) {
-        val next = transform(_sync.value)
-        _sync.value = next
-        saveSection(KEY_SYNC, next)
+        synchronized(syncUpdateLock) {
+            val next = transform(_sync.value)
+            _sync.value = next
+            saveSection(KEY_SYNC, next)
+        }
     }
 
     fun updateNetwork(transform: (NetworkSettings) -> NetworkSettings) {
@@ -420,15 +429,17 @@ class AppPreferences(private val storage: KeyValueStorage) {
     }
 
     fun resetAllToDefaults() {
-        storage.clear()
-        _appearance.value = AppearanceSettings()
-        _reading.value = ReadingSettings()
-        _ai.value = AISettings()
-        _translation.value = TranslationSettings()
-        _tts.value = TTSSettings()
-        _sync.value = SyncSettings()
-        _network.value = NetworkSettings()
-        _dashboard.value = DashboardSettings()
+        synchronized(syncUpdateLock) {
+            storage.clear()
+            _appearance.value = AppearanceSettings()
+            _reading.value = ReadingSettings()
+            _ai.value = AISettings()
+            _translation.value = TranslationSettings()
+            _tts.value = TTSSettings()
+            _sync.value = SyncSettings()
+            _network.value = NetworkSettings()
+            _dashboard.value = DashboardSettings()
+        }
     }
 
     private inline fun <reified T> loadSection(key: String, fallback: T): T {

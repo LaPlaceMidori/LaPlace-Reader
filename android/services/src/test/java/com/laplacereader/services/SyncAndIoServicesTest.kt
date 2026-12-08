@@ -6,12 +6,17 @@ import androidx.test.core.app.ApplicationProvider
 import com.laplacereader.core.config.AppPreferences
 import com.laplacereader.core.config.AppStoragePaths
 import com.laplacereader.core.config.InMemoryKeyValueStorage
+import com.laplacereader.core.database.AIConversationRepository
 import com.laplacereader.core.database.BookGroupRepository
 import com.laplacereader.core.database.BookNoteRepository
 import com.laplacereader.core.database.BookRepository
 import com.laplacereader.core.database.BookTagRepository
 import com.laplacereader.core.database.LaPlaceDatabaseHelper
 import com.laplacereader.core.database.ReadingTimeRepository
+import com.laplacereader.core.database.SyncStateRepository
+import com.laplacereader.core.model.AIChatConversation
+import com.laplacereader.core.model.AIChatMessage
+import com.laplacereader.core.model.AIMessageRole
 import com.laplacereader.core.model.Book
 import com.laplacereader.core.model.BookFormat
 import com.laplacereader.core.model.BookNote
@@ -36,8 +41,12 @@ import com.laplacereader.services.notes.NotesExportImportService
 import com.laplacereader.services.notes.NotesTransferError
 import com.laplacereader.services.search.SearchEngineError
 import com.laplacereader.services.search.SearchEngineService
+import com.laplacereader.services.sync.AppPreferencesSyncBaselineStore
+import com.laplacereader.services.sync.InMemorySyncBaselineStore
+import com.laplacereader.services.sync.SyncBaseline
 import com.laplacereader.services.sync.SyncCoordinator
 import com.laplacereader.services.sync.SyncError
+import com.laplacereader.services.sync.TestConnectionResult
 import com.laplacereader.services.sync.WebDAVClient
 import com.laplacereader.services.sync.WebDAVError
 import com.laplacereader.services.sync.WebDAVPropsLookupResult
@@ -274,6 +283,116 @@ class SyncAndIoServicesTest {
         }
     }
 
+    @Test
+    fun webdavXmlParser_prefersDecodedHrefOverDisplayname_andIgnores404Propstat() {
+        val xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>/dav/anx/data/file/%E4%B8%89%E4%BD%93.epub</D:href>
+                <D:propstat>
+                  <D:prop>
+                    <D:displayname>显示别名不是文件名.txt</D:displayname>
+                    <D:getcontentlength>123456</D:getcontentlength>
+                    <D:getlastmodified>Tue, 6 May 2025 08:00:00 +0000</D:getlastmodified>
+                    <D:getetag>W/"etag-v2"</D:getetag>
+                  </D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+                <D:propstat>
+                  <D:prop>
+                    <D:getlastmodified/>
+                    <D:getcontentlength>0</D:getcontentlength>
+                    <D:displayname/>
+                  </D:prop>
+                  <D:status>HTTP/1.1 404 Not Found</D:status>
+                </D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/dav/</D:href>
+                <D:propstat>
+                  <D:prop>
+                    <D:resourcetype><D:collection/></D:resourcetype>
+                    <D:displayname>RootFallback</D:displayname>
+                  </D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+            </D:multistatus>
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        val resources = WebDAVXMLParser.parseMultistatus(xml, basePath = "/dav")
+        assertEquals(2, resources.size)
+
+        // Decoded href filename MUST win over <displayname>
+        val file = resources[0]
+        assertEquals("三体.epub", file.name)
+        assertEquals(123456L, file.contentLength)
+        assertEquals("etag-v2", file.etag)
+        assertNotNull("404 propstat must NOT wipe 200 OK lastModified", file.lastModifiedEpochMillis)
+
+        // When relativePath is empty (root), fallback to <displayname>
+        val root = resources[1]
+        assertEquals("", root.path)
+        assertEquals("RootFallback", root.name)
+        assertTrue(root.isDirectory)
+    }
+
+    @Test
+    fun webdavClient_createDirectory_skipsExistingDir_andTolerates409WhenDirExists() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val client = WebDAVClient(
+                baseUrlString = server.url("/dav/").toString(),
+                username = "alice",
+                password = "secret"
+            )
+
+            val existingDirXml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <D:multistatus xmlns:D="DAV:">
+                  <D:response>
+                    <D:href>/dav/anx/</D:href>
+                    <D:propstat>
+                      <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                </D:multistatus>
+            """.trimIndent()
+
+            // 1. Existing directory: initial PROPFIND returns 207 collection -> ZERO MKCOL issued
+            server.enqueue(MockResponse().setResponseCode(207).setBody(existingDirXml))
+            client.createDirectory("anx", recursive = true)
+            assertEquals(1, server.requestCount)
+            assertEquals("PROPFIND", server.takeRequest().method)
+
+            // 2. Race / server returning 409 on MKCOL when directory actually exists -> verifies via PROPFIND and succeeds
+            server.enqueue(MockResponse().setResponseCode(404)) // initial directoryExists check
+            server.enqueue(MockResponse().setResponseCode(409).setBody("Already exists")) // MKCOL returns 409
+            server.enqueue(MockResponse().setResponseCode(207).setBody(existingDirXml)) // fallback PROPFIND confirms dir exists
+            client.createDirectory("anx", recursive = false)
+            assertEquals("PROPFIND", server.takeRequest().method)
+            assertEquals("MKCOL", server.takeRequest().method)
+            assertEquals("PROPFIND", server.takeRequest().method)
+
+            // 3. Genuine 409 when parent/dir truly does NOT exist -> throws HttpError(409)
+            server.enqueue(MockResponse().setResponseCode(404)) // initial directoryExists
+            server.enqueue(MockResponse().setResponseCode(409).setBody("Parent missing")) // MKCOL 409
+            server.enqueue(MockResponse().setResponseCode(404)) // verify with slash -> NotFound
+            server.enqueue(MockResponse().setResponseCode(404)) // verify without slash -> NotFound
+            try {
+                client.createDirectory("missing/child", recursive = false)
+                fail("真正缺失父目录的 409 必须抛出异常")
+            } catch (e: WebDAVError.HttpError) {
+                assertEquals(409, e.statusCode)
+            }
+        } finally {
+            server.shutdown()
+        }
+    }
+
     // =========================================================================
     // 2. SyncCoordinator Safety Guards, Atomic Upload, Conflict & Merge Tests
     // =========================================================================
@@ -301,6 +420,176 @@ class SyncAndIoServicesTest {
         }
         assertEquals(SyncStatus.FAILED, coordinator.status.value)
         assertTrue(mockTransport.uploadedPaths.isEmpty())
+    }
+
+    @Test
+    fun syncCoordinator_bothAndDownload404_reportFullRemoteUrl_whileUploadStillRejectsEmptyLibrary() = runTest {
+        val mockTransport = FakeWebDAVTransport()
+        val coordinator = SyncCoordinator(
+            dbHelper = dbHelper,
+            storage = storage,
+            transportFactory = { _, _ -> mockTransport }
+        )
+        val config = WebDAVConfig(
+            url = "https://webdav.kitazawa.io/onedrive/Backup",
+            username = "u",
+            enabled = true,
+            remoteBasePath = "LaPlace-Reader"
+        )
+        val expectedFullUrl = "https://webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader/database.db"
+
+        // 1. BOTH + remote 404 + 0 local books -> RemoteDatabaseNotFound with exact full URL
+        try {
+            coordinator.sync(config, direction = SyncDirection.BOTH, trigger = SyncTrigger.MANUAL)
+            fail("0 本书且远端 404 时 BOTH 必须抛出 RemoteDatabaseNotFound")
+        } catch (e: SyncError.RemoteDatabaseNotFound) {
+            assertEquals(expectedFullUrl, e.remoteUrl)
+            assertTrue(e.message!!.contains("HTTP 404"))
+            assertTrue(e.message!!.contains(expectedFullUrl))
+        }
+        assertEquals(SyncStatus.FAILED, coordinator.status.value)
+        assertTrue(coordinator.currentState().errorMessage!!.contains(expectedFullUrl))
+
+        // 2. DOWNLOAD + remote 404 -> DatabaseDownloadFailed containing exact full URL
+        try {
+            coordinator.sync(config, direction = SyncDirection.DOWNLOAD, trigger = SyncTrigger.MANUAL)
+            fail("远端 404 时 DOWNLOAD 必须抛出含完整 URL 的 DatabaseDownloadFailed")
+        } catch (e: SyncError.DatabaseDownloadFailed) {
+            assertTrue(e.detail.contains("HTTP 404"))
+            assertTrue(e.detail.contains(expectedFullUrl))
+            assertTrue(e.message!!.contains(expectedFullUrl))
+        }
+
+        // 3. Explicit UPLOAD + 0 local books -> STILL throws EmptyLocalLibraryUploadRejected
+        try {
+            coordinator.sync(config, direction = SyncDirection.UPLOAD, trigger = SyncTrigger.MANUAL)
+            fail("显式 UPLOAD 空库仍必须抛出 EmptyLocalLibraryUploadRejected")
+        } catch (_: SyncError.EmptyLocalLibraryUploadRejected) {
+            // expected
+        }
+        assertTrue(mockTransport.uploadedPaths.isEmpty())
+    }
+
+    @Test
+    fun syncCoordinator_emptyBasePathAndSmartDeduplication_andTestConnectionDetailed() = runTest {
+        // 1. Empty remoteBasePath resolves directly to database.db under config.url (never forced back to "anx")
+        val emptyBaseConfig = WebDAVConfig(
+            url = "https://webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader/",
+            username = "reader",
+            enabled = true,
+            remoteBasePath = ""
+        )
+        assertEquals("", SyncCoordinator.effectiveRemoteBase(emptyBaseConfig))
+        assertEquals("database.db", SyncCoordinator.resolveRelativePath(emptyBaseConfig, "database.db"))
+        assertEquals(
+            "https://webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader/database.db",
+            SyncCoordinator.resolveFullRemoteUrl(emptyBaseConfig, "database.db")
+        )
+        assertEquals(
+            "webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader",
+            SyncCoordinator.formatDisplayEndpoint(emptyBaseConfig)
+        )
+
+        // 2. Deduplication when config.url already ends with remoteBasePath
+        val dupConfig = WebDAVConfig(
+            url = "https://webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader",
+            username = "reader",
+            enabled = true,
+            remoteBasePath = "LaPlace-Reader"
+        )
+        assertEquals("", SyncCoordinator.effectiveRemoteBase(dupConfig))
+        assertEquals(
+            "https://webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader/database.db",
+            SyncCoordinator.resolveFullRemoteUrl(dupConfig, "database.db")
+        )
+        assertEquals(
+            SyncCoordinator.buildServerKey(emptyBaseConfig),
+            SyncCoordinator.buildServerKey(dupConfig)
+        )
+        assertEquals(
+            "webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader",
+            SyncCoordinator.formatDisplayEndpoint(dupConfig)
+        )
+
+        // Exact segment boundary: .../MyLaPlace-Reader + LaPlace-Reader must NOT deduplicate!
+        val partialSuffixConfig = WebDAVConfig(
+            url = "https://webdav.kitazawa.io/onedrive/Backup/MyLaPlace-Reader",
+            username = "reader",
+            enabled = true,
+            remoteBasePath = "LaPlace-Reader"
+        )
+        assertEquals("LaPlace-Reader", SyncCoordinator.effectiveRemoteBase(partialSuffixConfig))
+        assertEquals(
+            "https://webdav.kitazawa.io/onedrive/Backup/MyLaPlace-Reader/LaPlace-Reader/database.db",
+            SyncCoordinator.resolveFullRemoteUrl(partialSuffixConfig, "database.db")
+        )
+
+        // 3. End-to-end upload with deduplicated config writes directly to database.db & data/file/...
+        val bookFile = File(storage.filesDirectory, "dedup_book.txt").apply {
+            writeText("去重路径同步测试正文", StandardCharsets.UTF_8)
+        }
+        BookRepository(dbHelper).insert(
+            Book(
+                title = "去重路径测试书",
+                author = "作者",
+                filePath = "file/${bookFile.name}",
+                format = BookFormat.TXT,
+                fileMd5 = "md5_dedup_1",
+                fileSize = bookFile.length()
+            )
+        )
+
+        val transport = FakeWebDAVTransport()
+        val coordinator = SyncCoordinator(
+            dbHelper = dbHelper,
+            storage = storage,
+            transportFactory = { _, _ -> transport }
+        )
+
+        // testConnectionDetailed before DB exists -> databaseExists = false with exact full URL
+        val beforeUpload: TestConnectionResult = coordinator.testConnectionDetailed(dupConfig)
+        assertFalse(beforeUpload.databaseExists)
+        assertEquals(
+            "https://webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader/database.db",
+            beforeUpload.resolvedDatabaseUrl
+        )
+
+        val uploadOutcome = coordinator.sync(dupConfig, direction = SyncDirection.UPLOAD)
+        assertEquals(SyncDirection.UPLOAD, uploadOutcome.directionExecuted)
+        assertTrue(transport.files.containsKey("database.db"))
+        assertTrue(transport.files.containsKey("data/file/dedup_book.txt"))
+        assertFalse(transport.files.containsKey("LaPlace-Reader/database.db"))
+        assertFalse(transport.files.containsKey("anx/database.db"))
+
+        // testConnectionDetailed after DB exists -> databaseExists = true with exact full URL
+        val afterUpload: TestConnectionResult = coordinator.testConnectionDetailed(emptyBaseConfig)
+        assertTrue(afterUpload.databaseExists)
+        assertEquals(
+            "https://webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader/database.db",
+            afterUpload.resolvedDatabaseUrl
+        )
+    }
+
+    @Test
+    fun webdavClient_testConnectionThrowsNotFoundOn404Root() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val client = WebDAVClient(
+                baseUrlString = server.url("/missing-root/").toString(),
+                username = "alice",
+                password = "secret"
+            )
+            server.enqueue(MockResponse().setResponseCode(404))
+            try {
+                client.testConnection()
+                fail("根目录返回 HTTP 404 时 testConnection 必须抛出 WebDAVError.NotFound")
+            } catch (e: WebDAVError.NotFound) {
+                assertTrue(e.remotePath.contains("/missing-root/"))
+            }
+        } finally {
+            server.shutdown()
+        }
     }
 
     @Test
@@ -527,6 +816,571 @@ class SyncAndIoServicesTest {
             assertEquals("本地独有正文", restoredFile.readText(StandardCharsets.UTF_8))
         } finally {
             remoteTempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun syncCoordinator_fourQuadrants_twoDeviceLifecycle_clockSkew_andNoSqlitePollution() = runTest {
+        val deviceARoot = Files.createTempDirectory("laplace_device_a").toFile()
+        val deviceBRoot = Files.createTempDirectory("laplace_device_b").toFile()
+        try {
+            val storageA = AppStoragePaths(baseDirectory = deviceARoot).apply { ensureDirectoriesExist() }
+            val storageB = AppStoragePaths(baseDirectory = deviceBRoot).apply { ensureDirectoriesExist() }
+            val dbA = LaPlaceDatabaseHelper(context, storageA.databaseFile.absolutePath)
+            val dbB = LaPlaceDatabaseHelper(context, storageB.databaseFile.absolutePath)
+
+            val prefsStorageA = InMemoryKeyValueStorage()
+            val prefsStorageB = InMemoryKeyValueStorage()
+            val prefsA = AppPreferences(prefsStorageA)
+            val prefsB = AppPreferences(prefsStorageB)
+            val baselineA = AppPreferencesSyncBaselineStore(prefsA).also { it.attachTo(dbA) }
+            val baselineB = AppPreferencesSyncBaselineStore(prefsB).also { it.attachTo(dbB) }
+
+            // Simulate server clock +1 hour ahead of client clock!
+            val serverClockOffsetMs = 3_600_000L
+            val sharedCloud = FakeWebDAVTransport(clockOffsetMillis = serverClockOffsetMs)
+            val config = WebDAVConfig(
+                url = "https://dav.jianguoyun.com/dav/",
+                username = "reader@example.com",
+                enabled = true,
+                remoteBasePath = "anx"
+            )
+
+            val syncA = SyncCoordinator(
+                dbHelper = dbA,
+                storage = storageA,
+                baselineStore = baselineA,
+                transportFactory = { _, _ -> sharedCloud }
+            )
+            val syncB = SyncCoordinator(
+                dbHelper = dbB,
+                storage = storageB,
+                baselineStore = baselineB,
+                transportFactory = { _, _ -> sharedCloud }
+            )
+
+            try {
+                // 1. Device A adds a book & uploads to empty cloud (despite +1h server clock skew)
+                val bookFileA = File(storageA.filesDirectory, "book_a.txt").apply {
+                    writeText("设备 A 的第一本书", StandardCharsets.UTF_8)
+                }
+                val bookRepoA = BookRepository(dbA)
+                val bookA = bookRepoA.insert(
+                    Book(
+                        title = "设备A书籍",
+                        author = "作者A",
+                        filePath = "file/${bookFileA.name}",
+                        format = BookFormat.TXT,
+                        fileMd5 = "md5_book_a",
+                        fileSize = bookFileA.length()
+                    )
+                )
+                assertEquals(1L, prefsA.sync.value.localDataRevision)
+
+                val uploadA1 = syncA.sync(config, direction = SyncDirection.BOTH)
+                assertEquals(SyncDirection.UPLOAD, uploadA1.directionExecuted)
+                assertFalse(uploadA1.skippedDueToFreshness)
+                assertEquals(1L, prefsA.sync.value.lastSyncedLocalRevision)
+                assertNotNull(prefsA.sync.value.lastSyncedRemoteETag)
+                assertNotNull(prefsA.sync.value.lastSyncedRemoteModifiedMillis)
+                assertEquals(SyncCoordinator.buildServerKey(config), prefsA.sync.value.lastSyncedServerKey)
+                // CRITICAL: Zero writes to SQLite tb_sync_state!
+                assertTrue(SyncStateRepository(dbA).getAll().isEmpty())
+
+                // 2. Quadrant 1 (!localChanged && !remoteChanged): Device A re-syncs -> SKIP (no ping-pong!)
+                val skipA = syncA.sync(config, direction = SyncDirection.BOTH)
+                assertNull(skipA.directionExecuted)
+                assertTrue(skipA.skippedDueToFreshness)
+                assertEquals(0, skipA.uploadedFiles)
+                assertEquals(0, skipA.downloadedFiles)
+
+                // 3. Device B (empty library, 0 books) syncs -> DOWNLOAD (even with +1h clock skew)
+                sharedCloud.putRemote("anx/data/file/remote_orphan.epub", "keep-during-download".toByteArray())
+                val downloadB1 = syncB.sync(config, direction = SyncDirection.BOTH, allowPruneOrphans = true)
+                assertEquals(SyncDirection.DOWNLOAD, downloadB1.directionExecuted)
+                assertEquals(1, BookRepository(dbB).countNonDeleted())
+                // Safe orphan pruning: DOWNLOAD must NEVER delete remote files!
+                assertEquals(0, downloadB1.prunedRemoteFiles)
+                assertTrue(sharedCloud.files.containsKey("anx/data/file/remote_orphan.epub"))
+                // atomicReplaceDatabase MUST NOT dirty localDataRevision
+                assertEquals(0L, prefsB.sync.value.localDataRevision)
+                assertEquals(0L, prefsB.sync.value.lastSyncedLocalRevision)
+
+                // 4. Device B immediately re-syncs -> MUST SKIP (no ping-pong re-upload!)
+                val skipB = syncB.sync(config, direction = SyncDirection.BOTH)
+                assertNull(skipB.directionExecuted)
+                assertTrue(skipB.skippedDueToFreshness)
+
+                // 5. Non-business DB open / close / reopen / checkpoint / SyncState write does NOT bump localDataRevision!
+                val revBeforeReopen = prefsB.sync.value.localDataRevision
+                dbB.checkpointWal()
+                SyncStateRepository(dbB).setValue("non_business_key", "v1")
+                dbB.close()
+                val reopenedDbB = LaPlaceDatabaseHelper(context, storageB.databaseFile.absolutePath)
+                val reopenedPrefsB = AppPreferences(prefsStorageB)
+                val reopenedBaselineB = AppPreferencesSyncBaselineStore(reopenedPrefsB).also { it.attachTo(reopenedDbB) }
+                try {
+                    assertEquals(1, BookRepository(reopenedDbB).countNonDeleted())
+                    assertEquals(revBeforeReopen, reopenedPrefsB.sync.value.localDataRevision)
+
+                    val reopenedSyncB = SyncCoordinator(
+                        dbHelper = reopenedDbB,
+                        storage = storageB,
+                        baselineStore = reopenedBaselineB,
+                        transportFactory = { _, _ -> sharedCloud }
+                    )
+                    // Still skips cleanly after restart!
+                    val skipAfterRestart = reopenedSyncB.sync(config, direction = SyncDirection.BOTH)
+                    assertNull(skipAfterRestart.directionExecuted)
+                    assertTrue(skipAfterRestart.skippedDueToFreshness)
+
+                    // 6. Quadrant 2 (!localChanged && remoteChanged): Device A edits -> uploads -> Device B pulls!
+                    sharedCloud.advanceClockMillis(10_000L)
+                    bookRepoA.updateReadingProgress(bookA.id, "2:120", 0.55)
+                    val uploadA2 = syncA.sync(config, direction = SyncDirection.BOTH, allowPruneOrphans = true)
+                    assertEquals(SyncDirection.UPLOAD, uploadA2.directionExecuted)
+                    // Authoritative UPLOAD prunes remote orphan!
+                    assertEquals(1, uploadA2.prunedRemoteFiles)
+                    assertFalse(sharedCloud.files.containsKey("anx/data/file/remote_orphan.epub"))
+
+                    val pullB = reopenedSyncB.sync(config, direction = SyncDirection.BOTH)
+                    assertEquals(SyncDirection.DOWNLOAD, pullB.directionExecuted)
+                    assertEquals(0.55, BookRepository(reopenedDbB).fetchAll().first().readingPercentage, 0.001)
+
+                    // 7. Quadrant 3 (localChanged && !remoteChanged): Device B adds note -> uploads!
+                    val bBookId = BookRepository(reopenedDbB).fetchAll().first().id
+                    BookNoteRepository(reopenedDbB).insert(
+                        BookNote(
+                            bookId = bBookId,
+                            content = "设备 B 的批注",
+                            location = "2:120-140",
+                            chapter = "第二章",
+                            type = NoteType.HIGHLIGHT
+                        )
+                    )
+                    val uploadB = reopenedSyncB.sync(config, direction = SyncDirection.BOTH)
+                    assertEquals(SyncDirection.UPLOAD, uploadB.directionExecuted)
+
+                    // Device A pulls Device B's note
+                    val pullA = syncA.sync(config, direction = SyncDirection.BOTH)
+                    assertEquals(SyncDirection.DOWNLOAD, pullA.directionExecuted)
+                    assertEquals(1, BookNoteRepository(dbA).fetchAll().size)
+
+                    // 8. Quadrant 4 (localChanged && remoteChanged) with -1h clock skew -> ConflictRequiresDecision!
+                    sharedCloud.clockOffsetMillis = -3_600_000L
+                    sharedCloud.advanceClockMillis(15_000L)
+                    // A edits and uploads
+                    BookNoteRepository(dbA).insert(
+                        BookNote(
+                            bookId = BookRepository(dbA).fetchAll().first().id,
+                            content = "设备 A 并发批注",
+                            location = "3:10-20",
+                            chapter = "第三章",
+                            type = NoteType.HIGHLIGHT
+                        )
+                    )
+                    assertEquals(SyncDirection.UPLOAD, syncA.sync(config, direction = SyncDirection.BOTH).directionExecuted)
+
+                    // B also edits locally without pulling first
+                    BookNoteRepository(reopenedDbB).insert(
+                        BookNote(
+                            bookId = BookRepository(reopenedDbB).fetchAll().first().id,
+                            content = "设备 B 并发批注",
+                            location = "4:10-20",
+                            chapter = "第四章",
+                            type = NoteType.HIGHLIGHT
+                        )
+                    )
+                    try {
+                        reopenedSyncB.sync(config, direction = SyncDirection.BOTH)
+                        fail("本地与云端均变更时必须抛出 ConflictRequiresDecision")
+                    } catch (_: SyncError.ConflictRequiresDecision) {
+                        assertEquals(SyncStatus.CONFLICT, reopenedSyncB.status.value)
+                        assertNotNull(reopenedSyncB.pendingConflict.value)
+                    }
+                } finally {
+                    reopenedDbB.close()
+                }
+            } finally {
+                dbA.close()
+                dbB.close()
+            }
+        } finally {
+            deviceARoot.deleteRecursively()
+            deviceBRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun syncCoordinator_firstBindConflict_serverSwitchConflict_mergeAiTables_andLegacyDbFallback() = runTest {
+        val remoteTempDir = Files.createTempDirectory("laplace_first_bind_test").toFile()
+        try {
+            // Prepare remote DB containing a book + an AI conversation & messages
+            val remoteDbFile = File(remoteTempDir, "remote_ai.db")
+            val remoteHelper = LaPlaceDatabaseHelper(context, remoteDbFile.absolutePath)
+            val remoteBook = BookRepository(remoteHelper).insert(
+                Book(
+                    title = "远端AI书",
+                    author = "远端作者",
+                    filePath = "file/remote_ai.txt",
+                    format = BookFormat.TXT,
+                    fileMd5 = "md5_remote_ai"
+                )
+            )
+            val remoteAiRepo = AIConversationRepository(remoteHelper)
+            remoteAiRepo.saveConversation(
+                AIChatConversation(
+                    id = "conv-remote-only",
+                    title = "云端独立对话",
+                    bookId = remoteBook.id,
+                    providerId = "openai",
+                    model = "gpt-4o",
+                    createTime = 1_700_000_000_000L,
+                    updateTime = 1_700_000_100_000L,
+                    messages = listOf(
+                        AIChatMessage(
+                            id = "msg-r1",
+                            conversationId = "conv-remote-only",
+                            role = AIMessageRole.USER,
+                            content = "远端提问"
+                        ),
+                        AIChatMessage(
+                            id = "msg-r2",
+                            conversationId = "conv-remote-only",
+                            role = AIMessageRole.ASSISTANT,
+                            content = "远端回答"
+                        )
+                    )
+                )
+            )
+            remoteAiRepo.saveConversation(
+                AIChatConversation(
+                    id = "conv-shared",
+                    title = "更新后的共享对话标题",
+                    bookId = remoteBook.id,
+                    providerId = "openai",
+                    model = "gpt-4o",
+                    createTime = 1_700_000_000_000L,
+                    updateTime = 1_700_000_500_000L, // newer than local
+                    messages = listOf(
+                        AIChatMessage(
+                            id = "msg-shared-1",
+                            conversationId = "conv-shared",
+                            role = AIMessageRole.USER,
+                            content = "共同问题"
+                        ),
+                        AIChatMessage(
+                            id = "msg-shared-remote-2",
+                            conversationId = "conv-shared",
+                            role = AIMessageRole.ASSISTANT,
+                            content = "云端补充消息"
+                        )
+                    )
+                )
+            )
+            val remoteSnap = File(remoteTempDir, "remote_ai_snap.db")
+            remoteHelper.prepareConsistentSnapshot(remoteSnap)
+            val remoteDbBytes = remoteSnap.readBytes()
+            remoteHelper.close()
+
+            // Local DB has its own book + AI conversation (NO baseline -> first bind!)
+            val localBook = BookRepository(dbHelper).insert(
+                Book(
+                    title = "本地AI书",
+                    author = "本地作者",
+                    filePath = "file/local_ai.txt",
+                    format = BookFormat.TXT,
+                    fileMd5 = "md5_local_ai"
+                )
+            )
+            AIConversationRepository(dbHelper).saveConversation(
+                AIChatConversation(
+                    id = "conv-shared",
+                    title = "旧的本地标题",
+                    bookId = localBook.id,
+                    providerId = "openai",
+                    model = "gpt-4o-mini",
+                    createTime = 1_700_000_000_000L,
+                    updateTime = 1_700_000_200_000L,
+                    messages = listOf(
+                        AIChatMessage(
+                            id = "msg-shared-1",
+                            conversationId = "conv-shared",
+                            role = AIMessageRole.USER,
+                            content = "共同问题"
+                        ),
+                        AIChatMessage(
+                            id = "msg-shared-local-2",
+                            conversationId = "conv-shared",
+                            role = AIMessageRole.ASSISTANT,
+                            content = "本地补充消息"
+                        )
+                    )
+                )
+            )
+
+            val transport = FakeWebDAVTransport()
+            transport.putRemote("anx/database.db", remoteDbBytes, modifiedMillis = 1_700_000_600_000L, etag = "etag-remote-1")
+
+            val baselineStore = InMemorySyncBaselineStore().also { it.attachTo(dbHelper) }
+            val coordinator = SyncCoordinator(
+                dbHelper = dbHelper,
+                storage = storage,
+                baselineStore = baselineStore,
+                transportFactory = { _, _ -> transport }
+            )
+            val config = WebDAVConfig(
+                url = "https://dav.example.com/dav",
+                username = "u",
+                enabled = true,
+                remoteBasePath = "anx"
+            )
+
+            // 1. First bind with both local & remote non-empty MUST throw ConflictRequiresDecision (NEVER blind overwrite!)
+            try {
+                coordinator.sync(config, direction = SyncDirection.BOTH)
+                fail("首次关联且本地和云端均非空时必须提示冲突")
+            } catch (_: SyncError.ConflictRequiresDecision) {
+                assertEquals(SyncStatus.CONFLICT, coordinator.status.value)
+            }
+
+            // 2. MERGE_BOTH merges books + AI conversations + AI messages, and immediate re-sync skips cleanly!
+            val mergeOutcome = coordinator.resolveConflict(SyncConflictChoice.MERGE_BOTH, config)
+            assertTrue(mergeOutcome.mergedFromRemote)
+            assertEquals(2, BookRepository(dbHelper).countNonDeleted())
+
+            val mergedConvs = AIConversationRepository(dbHelper).fetchAll()
+            assertEquals(2, mergedConvs.size)
+            val mergedRemoteConv = mergedConvs.first { it.id == "conv-remote-only" }
+            assertEquals(2, mergedRemoteConv.messages.size)
+            val mergedRemoteBookId = BookRepository(dbHelper).fetchAll().first { it.fileMd5 == "md5_remote_ai" }.id
+            assertEquals(mergedRemoteBookId, mergedRemoteConv.bookId)
+
+            val mergedSharedConv = mergedConvs.first { it.id == "conv-shared" }
+            assertEquals("更新后的共享对话标题", mergedSharedConv.title)
+            assertEquals(3, mergedSharedConv.messages.size) // shared-1 + local-2 + remote-2
+
+            // Immediate re-sync skips cleanly because mergeRemoteDatabaseIntoLocal did NOT dirty localDataRevision
+            val afterMergeSync = coordinator.sync(config, direction = SyncDirection.BOTH)
+            assertNull(afterMergeSync.directionExecuted)
+            assertTrue(afterMergeSync.skippedDueToFreshness)
+
+            // 3. Switching server key invalidates baseline -> triggers first-bind conflict on new server!
+            val otherServerConfig = config.copy(remoteBasePath = "anx-other")
+            transport.putRemote("anx-other/database.db", remoteDbBytes, modifiedMillis = 1_700_000_700_000L, etag = "etag-other")
+            try {
+                coordinator.sync(otherServerConfig, direction = SyncDirection.BOTH)
+                fail("切换 WebDAV 目录/服务器后必须视为无基线并提示冲突")
+            } catch (_: SyncError.ConflictRequiresDecision) {
+                assertEquals(SyncStatus.CONFLICT, coordinator.status.value)
+            }
+
+            // 4. Legacy Anx fallback prefers <base>/database7.db over <base>/data/database7.db
+            val emptyRoot = Files.createTempDirectory("laplace_legacy_probe").toFile()
+            try {
+                val emptyStorage = AppStoragePaths(baseDirectory = emptyRoot).apply { ensureDirectoriesExist() }
+                val emptyDb = LaPlaceDatabaseHelper(context, emptyStorage.databaseFile.absolutePath)
+                try {
+                    val legacyTransport = FakeWebDAVTransport()
+                    legacyTransport.putRemote("anx/database7.db", remoteDbBytes, modifiedMillis = 1_700_000_800_000L, etag = "etag-legacy-root")
+                    val legacySync = SyncCoordinator(
+                        dbHelper = emptyDb,
+                        storage = emptyStorage,
+                        transportFactory = { _, _ -> legacyTransport }
+                    )
+                    val legacyOut = legacySync.sync(config, direction = SyncDirection.BOTH)
+                    assertEquals(SyncDirection.DOWNLOAD, legacyOut.directionExecuted)
+                    assertEquals(1, BookRepository(emptyDb).countNonDeleted())
+                    assertEquals("etag-legacy-root", legacySync.currentBaseline().lastSyncedRemoteETag)
+                } finally {
+                    emptyDb.close()
+                }
+            } finally {
+                emptyRoot.deleteRecursively()
+            }
+        } finally {
+            remoteTempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun syncCoordinator_downloadBookOnDemand_deduplicatesRemoteBase_andRedownloadsZeroByteFile() = runTest {
+        val bookRepo = BookRepository(dbHelper)
+        val fileName = "暴风城打工实录_1796698518722.epub"
+        val book = bookRepo.insert(
+            Book(
+                title = "暴风城打工实录",
+                author = "测试作者",
+                filePath = "file/$fileName",
+                format = BookFormat.EPUB,
+                fileMd5 = "md5_stormwind_1",
+                fileSize = 2048L
+            )
+        )
+
+        // Config where config.url already ends with remoteBasePath ("LaPlace-Reader") -> effectiveRemoteBase == ""
+        val dedupConfig = WebDAVConfig(
+            url = "https://webdav.kitazawa.io/onedrive/Backup/LaPlace-Reader",
+            username = "reader",
+            enabled = true,
+            remoteBasePath = "LaPlace-Reader"
+        )
+        assertEquals("", SyncCoordinator.effectiveRemoteBase(dedupConfig))
+        assertEquals("data/file/$fileName", SyncCoordinator.resolveRelativePath(dedupConfig, "data/file/$fileName"))
+
+        val transport = FakeWebDAVTransport()
+        val expectedBytes = "PK\u0003\u0004synthetic-epub-payload-暴风城打工实录".toByteArray(StandardCharsets.UTF_8)
+        transport.putRemote("data/file/$fileName", expectedBytes)
+
+        val coordinator = SyncCoordinator(
+            dbHelper = dbHelper,
+            storage = storage,
+            transportFactory = { _, _ -> transport }
+        )
+
+        // 1. Pre-create a 0-byte leftover local file -> must be treated as missing and re-downloaded!
+        val localTarget = book.resolvedFile(storage)
+        localTarget.parentFile?.mkdirs()
+        assertTrue(localTarget.createNewFile())
+        assertEquals(0L, localTarget.length())
+        assertFalse(SyncCoordinator.isBookFilePresentLocally(book, storage))
+        assertEquals(BookSyncStatus.REMOTE_ONLY, coordinator.syncStatus(listOf(book), dedupConfig)[book.id])
+
+        val downloaded = coordinator.downloadBookOnDemand(book = book, config = dedupConfig)
+        assertEquals(localTarget.absolutePath, downloaded.absolutePath)
+        assertTrue(downloaded.exists() && downloaded.length() == expectedBytes.size.toLong())
+        assertArrayEquals(expectedBytes, downloaded.readBytes())
+        assertTrue(SyncCoordinator.isBookFilePresentLocally(book, storage))
+        assertEquals(BookSyncStatus.BOTH, coordinator.syncStatus(listOf(book), dedupConfig)[book.id])
+
+        // 2. Subsequent call returns existing non-empty local file without re-fetching remotely
+        transport.files.remove("data/file/$fileName")
+        val cached = coordinator.downloadBookOnDemand(book = book, config = dedupConfig)
+        assertArrayEquals(expectedBytes, cached.readBytes())
+
+        // 3. Remote 0-byte file must NOT leave a 0-byte local artifact and must throw BookFileUnavailableRemotely
+        assertTrue(localTarget.delete())
+        transport.putRemote("data/file/$fileName", ByteArray(0))
+        try {
+            coordinator.downloadBookOnDemand(book = book, config = dedupConfig)
+            fail("0 字节远端文件下载必须失败并清理空文件")
+        } catch (e: SyncError.BookFileUnavailableRemotely) {
+            assertEquals(fileName, e.fileName)
+        }
+        assertFalse(localTarget.exists())
+
+        // 4. Remote 404 throws BookFileUnavailableRemotely
+        transport.files.remove("data/file/$fileName")
+        try {
+            coordinator.downloadBookOnDemand(book = book, config = dedupConfig)
+            fail("远端缺失书籍文件必须抛出 BookFileUnavailableRemotely")
+        } catch (e: SyncError.BookFileUnavailableRemotely) {
+            assertEquals(fileName, e.fileName)
+        }
+    }
+
+    @Test
+    fun webdavClient_downloadFile_crossOrigin302PresignedUrl_stripsAuthorizationAndStreamsAtomically() = runTest {
+        val primaryServer = MockWebServer()
+        val cdnServer = MockWebServer()
+        primaryServer.start()
+        cdnServer.start()
+        try {
+            val fileName = "暴风城打工实录_1796698518722.epub"
+            val book = BookRepository(dbHelper).insert(
+                Book(
+                    title = "暴风城打工实录",
+                    author = "作者",
+                    filePath = "file/$fileName",
+                    format = BookFormat.EPUB,
+                    fileSize = 150_000L
+                )
+            )
+
+            // Build >128KB payload spanning multiple 64KB stream buffer reads
+            val largePayload = ByteArray(150_000) { idx -> ((idx * 31 + 7) and 0xFF).toByte() }
+            val encodedName = "%E6%9A%B4%E9%A3%8E%E5%9F%8E%E6%89%93%E5%B7%A5%E5%AE%9E%E5%BD%95_1796698518722.epub"
+            val propfindXml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <D:multistatus xmlns:D="DAV:">
+                  <D:response>
+                    <D:href>/onedrive/Backup/LaPlace-Reader/data/file/$encodedName</D:href>
+                    <D:propstat>
+                      <D:prop>
+                        <D:resourcetype/>
+                        <D:getcontentlength>${largePayload.size}</D:getcontentlength>
+                      </D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                </D:multistatus>
+            """.trimIndent()
+
+            val presignedQuery = "tempauth=eyJhbGciOiJSUzI1NiJ9.token%2Fpart%2B1&download=1"
+            val cdnPresignedUrl = cdnServer.url("/personal/user/download.aspx").newBuilder()
+                .encodedQuery(presignedQuery)
+                .build()
+                .toString()
+
+            // 1. PROPFIND on AList primary server returns 207 Found
+            primaryServer.enqueue(MockResponse().setResponseCode(207).setBody(propfindXml))
+            // 2. GET on AList primary server returns 302 redirect to presigned cross-origin OneDrive CDN URL
+            primaryServer.enqueue(
+                MockResponse()
+                    .setResponseCode(302)
+                    .addHeader("Location", cdnPresignedUrl)
+            )
+            // 3. Cross-origin CDN serves the full payload
+            cdnServer.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody(okio.Buffer().write(largePayload))
+            )
+
+            val secretStore = InMemorySecretStore().apply {
+                setString("sync.webdav.password", "top-secret-pass")
+            }
+            val config = WebDAVConfig(
+                url = primaryServer.url("/onedrive/Backup/LaPlace-Reader").toString(),
+                username = "kitazawa",
+                enabled = true,
+                remoteBasePath = "LaPlace-Reader"
+            )
+            val coordinator = SyncCoordinator(
+                dbHelper = dbHelper,
+                storage = storage,
+                secretStore = secretStore
+            )
+
+            val downloaded = coordinator.downloadBookOnDemand(book = book, config = config)
+            assertTrue(downloaded.exists() && downloaded.isFile)
+            assertEquals(largePayload.size.toLong(), downloaded.length())
+            assertArrayEquals(largePayload, downloaded.readBytes())
+
+            // Zero leftover .part temp files in storage.filesDirectory
+            val leftoverParts = storage.filesDirectory.listFiles { f -> f.name.endsWith(".part") }.orEmpty()
+            assertTrue("下载完成后不应残留 .part 临时文件", leftoverParts.isEmpty())
+
+            // Verify primary requests: PROPFIND then GET with Authorization & deduplicated URL
+            val propReq = primaryServer.takeRequest()
+            assertEquals("PROPFIND", propReq.method)
+            assertEquals("/onedrive/Backup/LaPlace-Reader/data/file/$encodedName", propReq.path)
+            assertNotNull(propReq.getHeader("Authorization"))
+
+            val getReq = primaryServer.takeRequest()
+            assertEquals("GET", getReq.method)
+            assertEquals("/onedrive/Backup/LaPlace-Reader/data/file/$encodedName", getReq.path)
+            assertNotNull(getReq.getHeader("Authorization"))
+
+            // Verify cross-origin 302 CDN request: GET preserved, Authorization stripped, Host updated, query preserved
+            val cdnReq = cdnServer.takeRequest()
+            assertEquals("GET", cdnReq.method)
+            assertNull("302 跨源重定向至 CDN 必须剥离 Authorization 头", cdnReq.getHeader("Authorization"))
+            assertEquals("${cdnServer.hostName}:${cdnServer.port}", cdnReq.getHeader("Host"))
+            assertEquals("/personal/user/download.aspx?$presignedQuery", cdnReq.path)
+        } finally {
+            primaryServer.shutdown()
+            cdnServer.shutdown()
         }
     }
 
@@ -1064,19 +1918,34 @@ class SyncAndIoServicesTest {
     }
 
     private class FakeWebDAVTransport(
-        private val failMove: Boolean = false
+        private val failMove: Boolean = false,
+        var clockOffsetMillis: Long = 0L
     ) : WebDAVTransport {
         val files = linkedMapOf<String, ByteArray>()
         val modifiedTimes = linkedMapOf<String, Long>()
+        val etags = linkedMapOf<String, String>()
         val directories = linkedSetOf<String>()
         val uploadedPaths = mutableListOf<String>()
         val moveCalls = mutableListOf<Pair<String, String>>()
         val deletedPaths = mutableListOf<String>()
+        private var etagCounter = 0
 
-        fun putRemote(path: String, bytes: ByteArray, modifiedMillis: Long = System.currentTimeMillis()) {
+        private fun serverNowMillis(): Long = System.currentTimeMillis() + clockOffsetMillis
+
+        fun advanceClockMillis(deltaMillis: Long) {
+            clockOffsetMillis += deltaMillis
+        }
+
+        fun putRemote(
+            path: String,
+            bytes: ByteArray,
+            modifiedMillis: Long = serverNowMillis(),
+            etag: String? = null
+        ) {
             val norm = path.trim('/')
             files[norm] = bytes.copyOf()
             modifiedTimes[norm] = modifiedMillis
+            etags[norm] = etag ?: "mock-${++etagCounter}-${bytes.size}"
         }
 
         override suspend fun testConnection() = Unit
@@ -1091,8 +1960,8 @@ class SyncAndIoServicesTest {
                         name = norm.substringAfterLast('/'),
                         isDirectory = false,
                         contentLength = data.size.toLong(),
-                        lastModifiedEpochMillis = modifiedTimes[norm] ?: System.currentTimeMillis(),
-                        etag = "mock-${data.size}"
+                        lastModifiedEpochMillis = modifiedTimes[norm] ?: serverNowMillis(),
+                        etag = etags[norm] ?: "mock-${data.size}"
                     )
                 )
             }
@@ -1103,7 +1972,7 @@ class SyncAndIoServicesTest {
                         name = norm.substringAfterLast('/'),
                         isDirectory = true,
                         contentLength = 0L,
-                        lastModifiedEpochMillis = System.currentTimeMillis(),
+                        lastModifiedEpochMillis = serverNowMillis(),
                         etag = null
                     )
                 )
@@ -1124,7 +1993,7 @@ class SyncAndIoServicesTest {
                     isDirectory = false,
                     contentLength = data.size.toLong(),
                     lastModifiedEpochMillis = modifiedTimes[path],
-                    etag = "mock-${data.size}"
+                    etag = etags[path] ?: "mock-${data.size}"
                 )
             }
         }
@@ -1148,7 +2017,8 @@ class SyncAndIoServicesTest {
             val norm = remotePath.trim('/')
             uploadedPaths.add(norm)
             files[norm] = data.copyOf()
-            modifiedTimes[norm] = System.currentTimeMillis()
+            modifiedTimes[norm] = serverNowMillis()
+            etags[norm] = "mock-${++etagCounter}-${data.size}"
         }
 
         override suspend fun uploadFile(localFile: File, remotePath: String, contentType: String) {
@@ -1163,9 +2033,11 @@ class SyncAndIoServicesTest {
                 throw WebDAVError.HttpError(405, "Method Not Allowed")
             }
             val data = files.remove(src) ?: throw WebDAVError.NotFound(from)
-            val mod = modifiedTimes.remove(src) ?: System.currentTimeMillis()
+            val mod = modifiedTimes.remove(src) ?: serverNowMillis()
+            val etag = etags.remove(src) ?: "mock-${++etagCounter}-${data.size}"
             files[dst] = data
             modifiedTimes[dst] = mod
+            etags[dst] = etag
         }
 
         override suspend fun delete(remotePath: String) {
@@ -1173,6 +2045,7 @@ class SyncAndIoServicesTest {
             deletedPaths.add(norm)
             files.remove(norm)
             modifiedTimes.remove(norm)
+            etags.remove(norm)
         }
     }
 }

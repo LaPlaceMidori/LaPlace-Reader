@@ -7,19 +7,15 @@ import android.view.View
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -29,13 +25,11 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -88,26 +82,20 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogWindowProvider
+import com.laplace.ui.patterns.LaPlaceMarkdownContent
 import com.laplacereader.android.designsystem.LaPlaceConfirmDialog
 import com.laplacereader.android.designsystem.LaPlaceDivider
 import com.laplacereader.android.designsystem.LaPlaceEmptyState
@@ -117,15 +105,12 @@ import com.laplacereader.android.designsystem.LaPlaceSheetActionRow
 import com.laplacereader.android.designsystem.LocalLaPlaceTokens
 import com.laplacereader.android.designsystem.LocalToastController
 import com.laplacereader.android.designsystem.tabular
-import com.laplacereader.android.ui.common.parseHexColor
 import com.laplacereader.core.config.AppPreferences
 import com.laplacereader.core.database.AIConversationRepository
 import com.laplacereader.core.database.LaPlaceDatabaseHelper
 import com.laplacereader.core.model.AIChatConversation
 import com.laplacereader.core.model.AIChatMessage
 import com.laplacereader.core.model.AIMessageRole
-import com.laplacereader.core.model.CodeHighlightTheme
-import com.laplacereader.engine.render.CodeSyntaxHighlighter
 import com.laplacereader.services.ai.AIAgentEvent
 import com.laplacereader.services.ai.AIAgentRunner
 import com.laplacereader.services.ai.AIPromptBuilder
@@ -338,13 +323,9 @@ fun AIAssistantScreen(
 
     val listState = rememberLazyListState()
 
-    LaunchedEffect(
-        displayedMessages.size,
-        streamingMessage?.content?.length,
-        streamingMessage?.toolCalls?.size
-    ) {
+    LaunchedEffect(displayedMessages.size) {
         if (displayedMessages.isNotEmpty()) {
-            listState.scrollToItem(displayedMessages.lastIndex)
+            listState.animateScrollToItem(displayedMessages.lastIndex)
         }
     }
 
@@ -1280,15 +1261,15 @@ private fun AIChatTurnItem(
             MindmapCard(step = step)
         }
 
-        // 3. 原生 Markdown 回复正文直接铺于画布
+        // 3. 原生 Markdown 回复正文直接铺于画布（共享 LDS 3.0 渲染引擎）
         if (message.content.isNotBlank()) {
-            SelectionContainer {
-                AIMarkdownContent(
-                    markdown = message.content,
-                    fontSize = fontSize,
-                    onCopyCode = onCopyText
-                )
-            }
+            LaPlaceMarkdownContent(
+                markdown = message.content,
+                textColor = tokens.textPrimary,
+                selectable = true,
+                fontSize = fontSize,
+                onCopyCode = onCopyText
+            )
         } else if (isStreamingThis && reasoning.isEmpty() && message.toolCalls.isEmpty()) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1351,489 +1332,6 @@ private fun AIChatTurnItem(
                         modifier = Modifier.size(20.dp)
                     )
                 }
-            }
-        }
-    }
-}
-
-// MARK: - 原生 Jetpack Compose Markdown 渲染引擎
-
-private sealed class MarkdownBlock {
-    data class Heading(val level: Int, val text: String) : MarkdownBlock()
-    data class Paragraph(val text: String) : MarkdownBlock()
-    data class BulletItem(val marker: String, val text: String) : MarkdownBlock()
-    data class Quote(val text: String) : MarkdownBlock()
-    data class CodeFence(val language: String?, val code: String) : MarkdownBlock()
-    data class Table(val headers: List<String>, val rows: List<List<String>>) : MarkdownBlock()
-    data object HorizontalRule : MarkdownBlock()
-}
-
-@Composable
-private fun AIMarkdownContent(
-    markdown: String,
-    fontSize: TextUnit,
-    onCopyCode: (String) -> Unit
-) {
-    val tokens = LocalLaPlaceTokens.current
-    val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
-    val bodyLineHeight = (fontSize.value * 1.62f).sp
-
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        blocks.forEach { block ->
-            when (block) {
-                is MarkdownBlock.Heading -> {
-                    val headingSp = when (block.level) {
-                        1 -> (fontSize.value + 5f).sp
-                        2 -> (fontSize.value + 3f).sp
-                        3 -> (fontSize.value + 1.5f).sp
-                        else -> fontSize
-                    }
-                    Text(
-                        text = renderInlineMarkdown(block.text, tokens.accent, tokens.surfaceInset),
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontSize = headingSp,
-                            fontWeight = FontWeight.SemiBold,
-                            lineHeight = (headingSp.value * 1.38f).sp
-                        ),
-                        color = tokens.textPrimary
-                    )
-                }
-                is MarkdownBlock.Paragraph -> {
-                    Text(
-                        text = renderInlineMarkdown(block.text, tokens.accent, tokens.surfaceInset),
-                        style = MaterialTheme.typography.bodyLarge.copy(
-                            fontSize = fontSize,
-                            lineHeight = bodyLineHeight
-                        ),
-                        color = tokens.textPrimary
-                    )
-                }
-                is MarkdownBlock.BulletItem -> {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Text(
-                            text = block.marker,
-                            style = MaterialTheme.typography.bodyLarge.copy(
-                                fontSize = fontSize,
-                                lineHeight = bodyLineHeight,
-                                fontWeight = FontWeight.Medium
-                            ),
-                            color = tokens.accent
-                        )
-                        Text(
-                            text = renderInlineMarkdown(block.text, tokens.accent, tokens.surfaceInset),
-                            style = MaterialTheme.typography.bodyLarge.copy(
-                                fontSize = fontSize,
-                                lineHeight = bodyLineHeight
-                            ),
-                            color = tokens.textPrimary,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-                is MarkdownBlock.Quote -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(IntrinsicSize.Min)
-                            .padding(vertical = 2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(3.dp)
-                                .fillMaxHeight()
-                                .clip(CircleShape)
-                                .background(if (tokens.isEInk) tokens.textPrimary else tokens.accent.copy(alpha = 0.6f))
-                        )
-                        Text(
-                            text = renderInlineMarkdown(block.text, tokens.accent, tokens.surfaceInset),
-                            style = MaterialTheme.typography.bodyLarge.copy(
-                                fontSize = fontSize,
-                                lineHeight = bodyLineHeight,
-                                fontStyle = FontStyle.Italic
-                            ),
-                            color = tokens.textSecondary,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-                is MarkdownBlock.CodeFence -> {
-                    HighlightedCodeBlockCard(
-                        code = block.code,
-                        language = block.language,
-                        onCopy = { onCopyCode(block.code) }
-                    )
-                }
-                is MarkdownBlock.Table -> {
-                    MarkdownTableBlock(headers = block.headers, rows = block.rows)
-                }
-                MarkdownBlock.HorizontalRule -> {
-                    LaPlaceDivider(modifier = Modifier.padding(vertical = 4.dp))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HighlightedCodeBlockCard(
-    code: String,
-    language: String?,
-    onCopy: () -> Unit
-) {
-    val tokens = LocalLaPlaceTokens.current
-    val palette = remember(tokens.isDark) {
-        CodeSyntaxHighlighter.palette(CodeHighlightTheme.AUTO, isDarkTheme = tokens.isDark)
-    }
-    val highlightedText: AnnotatedString = remember(code, language, palette, tokens.isEInk, tokens.textPrimary) {
-        if (tokens.isEInk) {
-            AnnotatedString(code)
-        } else {
-            val syntaxTokens = CodeSyntaxHighlighter.highlight(
-                code = code,
-                language = language,
-                palette = palette
-            )
-            val baseColor = parseHexColor(palette.textColorHex, fallback = tokens.textPrimary)
-            buildAnnotatedString {
-                append(code)
-                addStyle(SpanStyle(color = baseColor), 0, code.length)
-                for (tok in syntaxTokens) {
-                    val safeStart = tok.start.coerceIn(0, code.length)
-                    val safeEnd = tok.end.coerceIn(safeStart, code.length)
-                    if (safeStart < safeEnd) {
-                        addStyle(
-                            SpanStyle(
-                                color = parseHexColor(tok.colorHex, fallback = baseColor),
-                                fontWeight = if (tok.isBold) FontWeight.SemiBold else FontWeight.Normal,
-                                fontStyle = if (tok.isItalic) FontStyle.Italic else FontStyle.Normal
-                            ),
-                            safeStart,
-                            safeEnd
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    val bgColor = if (tokens.isEInk) {
-        tokens.surfaceCanvas
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerLow
-    }
-    val shape = RoundedCornerShape(LaPlaceRadius.Card)
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(bgColor)
-            .then(
-                if (tokens.isEInk) {
-                    Modifier.border(1.25.dp, tokens.hairline, shape)
-                } else {
-                    Modifier
-                }
-            )
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = language?.takeIf { it.isNotBlank() }?.uppercase() ?: "代码",
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                color = tokens.textSecondary
-            )
-            IconButton(
-                onClick = onCopy,
-                modifier = Modifier.size(34.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.ContentCopy,
-                    contentDescription = "复制",
-                    tint = tokens.textSecondary,
-                    modifier = Modifier.size(16.dp)
-                )
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(start = 14.dp, end = 14.dp, bottom = 14.dp, top = 2.dp)
-        ) {
-            Text(
-                text = highlightedText,
-                style = MaterialTheme.typography.bodySmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.5.sp,
-                    lineHeight = 19.sp
-                )
-            )
-        }
-    }
-}
-
-@Composable
-private fun MarkdownTableBlock(
-    headers: List<String>,
-    rows: List<List<String>>
-) {
-    val tokens = LocalLaPlaceTokens.current
-    val shape = RoundedCornerShape(LaPlaceRadius.Control)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .clip(shape)
-            .background(if (tokens.isEInk) tokens.surfaceCanvas else MaterialTheme.colorScheme.surfaceContainerLow)
-            .then(
-                if (tokens.isEInk) Modifier.border(1.25.dp, tokens.hairline, shape) else Modifier
-            )
-    ) {
-        if (headers.isNotEmpty()) {
-            Row {
-                headers.forEach { cell ->
-                    Text(
-                        text = cell,
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = tokens.textPrimary,
-                        modifier = Modifier
-                            .widthIn(min = 84.dp, max = 200.dp)
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
-                    )
-                }
-            }
-            LaPlaceDivider()
-        }
-        rows.forEachIndexed { idx, row ->
-            Row {
-                row.forEach { cell ->
-                    Text(
-                        text = cell,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = tokens.textSecondary,
-                        modifier = Modifier
-                            .widthIn(min = 84.dp, max = 200.dp)
-                            .padding(horizontal = 12.dp, vertical = 7.dp)
-                    )
-                }
-            }
-            if (idx < rows.lastIndex) {
-                LaPlaceDivider(color = tokens.hairline.copy(alpha = 0.55f))
-            }
-        }
-    }
-}
-
-private fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
-    val lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    val result = mutableListOf<MarkdownBlock>()
-    var i = 0
-
-    while (i < lines.size) {
-        val line = lines[i]
-        val trimmed = line.trim()
-
-        if (trimmed.isEmpty()) {
-            i++
-            continue
-        }
-
-        if (trimmed.startsWith("```")) {
-            val lang = trimmed.removePrefix("```").trim().ifEmpty { null }
-            val codeLines = mutableListOf<String>()
-            i++
-            while (i < lines.size && !lines[i].trim().startsWith("```")) {
-                codeLines.add(lines[i])
-                i++
-            }
-            if (i < lines.size) i++
-            result.add(MarkdownBlock.CodeFence(language = lang, code = codeLines.joinToString("\n")))
-            continue
-        }
-
-        if (trimmed == "---" || trimmed == "***" || trimmed == "___") {
-            result.add(MarkdownBlock.HorizontalRule)
-            i++
-            continue
-        }
-
-        val headingMatch = Regex("""^(#{1,4})\s+(.+)$""").matchEntire(trimmed)
-        if (headingMatch != null) {
-            result.add(MarkdownBlock.Heading(headingMatch.groupValues[1].length, headingMatch.groupValues[2].trim()))
-            i++
-            continue
-        }
-
-        if (trimmed.startsWith("|") && trimmed.endsWith("|") && i + 1 < lines.size &&
-            lines[i + 1].trim().matches(Regex("""^\|[\s:|\-]+\|$"""))
-        ) {
-            val headers = splitTableRow(trimmed)
-            i += 2
-            val tableRows = mutableListOf<List<String>>()
-            while (i < lines.size && lines[i].trim().startsWith("|")) {
-                tableRows.add(splitTableRow(lines[i].trim()))
-                i++
-            }
-            result.add(MarkdownBlock.Table(headers = headers, rows = tableRows))
-            continue
-        }
-
-        if (trimmed.startsWith(">")) {
-            val quoteLines = mutableListOf<String>()
-            while (i < lines.size && lines[i].trim().startsWith(">")) {
-                quoteLines.add(lines[i].trim().removePrefix(">").trim())
-                i++
-            }
-            result.add(MarkdownBlock.Quote(quoteLines.joinToString("\n")))
-            continue
-        }
-
-        val bulletMatch = Regex("""^[-*+•]\s+(.+)$""").matchEntire(trimmed)
-        if (bulletMatch != null) {
-            result.add(MarkdownBlock.BulletItem("•", bulletMatch.groupValues[1]))
-            i++
-            continue
-        }
-
-        val orderedMatch = Regex("""^(\d+[.)])\s+(.+)$""").matchEntire(trimmed)
-        if (orderedMatch != null) {
-            result.add(MarkdownBlock.BulletItem(orderedMatch.groupValues[1], orderedMatch.groupValues[2]))
-            i++
-            continue
-        }
-
-        val paraLines = mutableListOf<String>()
-        while (i < lines.size) {
-            val cur = lines[i].trim()
-            if (cur.isEmpty() ||
-                cur.startsWith("```") ||
-                cur.startsWith("#") ||
-                cur.startsWith(">") ||
-                cur == "---" || cur == "***" || cur == "___" ||
-                cur.matches(Regex("""^[-*+•]\s+.+$""")) ||
-                cur.matches(Regex("""^\d+[.)]\s+.+$""")) ||
-                (cur.startsWith("|") && cur.endsWith("|"))
-            ) {
-                break
-            }
-            paraLines.add(lines[i].trimEnd())
-            i++
-        }
-        if (paraLines.isNotEmpty()) {
-            result.add(MarkdownBlock.Paragraph(paraLines.joinToString("\n")))
-        } else {
-            i++
-        }
-    }
-    return result
-}
-
-private fun splitTableRow(line: String): List<String> =
-    line.trim().removePrefix("|").removeSuffix("|").split("|").map { it.trim() }
-
-private fun renderInlineMarkdown(
-    text: String,
-    accentColor: Color,
-    codeBg: Color
-): AnnotatedString = buildAnnotatedString {
-    var i = 0
-    val n = text.length
-    while (i < n) {
-        when {
-            text[i] == '`' -> {
-                val end = text.indexOf('`', i + 1)
-                if (end > i + 1) {
-                    val start = length
-                    append(text.substring(i + 1, end))
-                    addStyle(
-                        SpanStyle(
-                            fontFamily = FontFamily.Monospace,
-                            background = codeBg,
-                            color = accentColor
-                        ),
-                        start,
-                        length
-                    )
-                    i = end + 1
-                } else {
-                    append(text[i])
-                    i++
-                }
-            }
-            i + 1 < n && text[i] == '*' && text[i + 1] == '*' -> {
-                val end = text.indexOf("**", i + 2)
-                if (end > i + 2) {
-                    val start = length
-                    append(text.substring(i + 2, end))
-                    addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, length)
-                    i = end + 2
-                } else {
-                    append("**")
-                    i += 2
-                }
-            }
-            i + 1 < n && text[i] == '~' && text[i + 1] == '~' -> {
-                val end = text.indexOf("~~", i + 2)
-                if (end > i + 2) {
-                    val start = length
-                    append(text.substring(i + 2, end))
-                    addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), start, length)
-                    i = end + 2
-                } else {
-                    append("~~")
-                    i += 2
-                }
-            }
-            text[i] == '*' -> {
-                val end = text.indexOf('*', i + 1)
-                if (end > i + 1) {
-                    val start = length
-                    append(text.substring(i + 1, end))
-                    addStyle(SpanStyle(fontStyle = FontStyle.Italic), start, length)
-                    i = end + 1
-                } else {
-                    append('*')
-                    i++
-                }
-            }
-            text[i] == '[' -> {
-                val closeBracket = text.indexOf(']', i + 1)
-                if (closeBracket > i + 1 && closeBracket + 1 < n && text[closeBracket + 1] == '(') {
-                    val closeParen = text.indexOf(')', closeBracket + 2)
-                    if (closeParen > closeBracket + 2) {
-                        val label = text.substring(i + 1, closeBracket)
-                        val start = length
-                        append(label)
-                        addStyle(
-                            SpanStyle(
-                                color = accentColor,
-                                textDecoration = TextDecoration.Underline
-                            ),
-                            start,
-                            length
-                        )
-                        i = closeParen + 1
-                        continue
-                    }
-                }
-                append(text[i])
-                i++
-            }
-            else -> {
-                append(text[i])
-                i++
             }
         }
     }

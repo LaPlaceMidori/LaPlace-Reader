@@ -26,9 +26,15 @@ public struct SyncStatusPopover: View {
         return (both, local, remote, max(1, both + local + remote))
     }
 
+    private var libraryStorageSummary: String {
+        let totalSize = appState.books.reduce(Int64(0)) { $0 + max(0, $1.fileSize) }
+        return "\(appState.books.count) 本 · \(UIFormatters.formatByteCount(totalSize))"
+    }
+
     private var statusBadge: (text: String, status: DSStatus) {
         if !appState.syncPrefs.webDAV.enabled { return ("未启用", .neutral) }
         if appState.syncSnapshot.isSyncing { return ("同步中", .info) }
+        if appState.syncSnapshot.phase == .conflict { return ("同步冲突", .warning) }
         if let err = appState.syncSnapshot.errorMessage, !err.isEmpty { return ("同步失败", .error) }
         return ("已连接", .success)
     }
@@ -55,6 +61,15 @@ public struct SyncStatusPopover: View {
 
             if !appState.syncPrefs.webDAV.enabled {
                 VStack(alignment: .leading, spacing: Theme.Space.m) {
+                    HStack {
+                        Text("本机书库")
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(libraryStorageSummary)
+                            .font(Theme.Typography.numeric(12, weight: .medium))
+                            .foregroundStyle(.primary)
+                    }
                     Text("尚未启用 WebDAV 同步")
                         .font(Theme.Typography.callout)
                         .foregroundStyle(.secondary)
@@ -90,6 +105,26 @@ public struct SyncStatusPopover: View {
                     }
                     .buttonStyle(.dsPrimary)
                     .disabled(appState.syncSnapshot.isSyncing)
+
+                    HStack(spacing: Theme.Space.s) {
+                        Button {
+                            Task { await appState.triggerSync(direction: .upload, trigger: .manual) }
+                        } label: {
+                            Label("仅上传", systemImage: "icloud.and.arrow.up")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.dsSecondary(compact: true))
+                        .disabled(appState.syncSnapshot.isSyncing)
+
+                        Button {
+                            Task { await appState.triggerSync(direction: .download, trigger: .manual) }
+                        } label: {
+                            Label("仅下载", systemImage: "icloud.and.arrow.down")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.dsSecondary(compact: true))
+                        .disabled(appState.syncSnapshot.isSyncing)
+                    }
 
                     if counts.remoteOnly > 0 {
                         Button {
@@ -130,7 +165,7 @@ public struct SyncStatusPopover: View {
                 Text(err)
                     .font(Theme.Typography.caption)
                     .foregroundStyle(.primary)
-                    .lineLimit(4)
+                    .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(Theme.Space.m)
@@ -145,7 +180,7 @@ public struct SyncStatusPopover: View {
                     .font(Theme.Typography.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(UIFormatters.formatDate(appState.syncPrefs.lastSyncDate, includeTime: true))
+                Text(UIFormatters.formatDate(appState.syncPrefs.lastSyncDate ?? appState.syncSnapshot.lastSyncTime, includeTime: true))
                     .font(Theme.Typography.caption)
                     .monospacedDigit()
             }
@@ -156,9 +191,15 @@ public struct SyncStatusPopover: View {
         let c = counts
         let total = CGFloat(c.total)
         return VStack(alignment: .leading, spacing: Theme.Space.s) {
-            Text("书库存储分布")
-                .font(Theme.Typography.captionEmphasis)
-                .foregroundStyle(.secondary)
+            HStack {
+                Text("书库存储分布")
+                    .font(Theme.Typography.captionEmphasis)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(libraryStorageSummary)
+                    .font(Theme.Typography.numeric(11, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
 
             GeometryReader { geo in
                 HStack(spacing: 3) {

@@ -1,5 +1,8 @@
 package com.laplacereader.android.app
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -65,6 +68,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.laplacereader.android.designsystem.BookCoverImageCache
 import com.laplacereader.android.designsystem.LaPlaceChip
 import com.laplacereader.android.designsystem.LaPlaceDivider
 import com.laplacereader.android.designsystem.LaPlaceRadius
@@ -82,17 +89,27 @@ import com.laplacereader.android.ui.reader.VolumeKeyDirection
 import com.laplacereader.android.ui.search.GlobalSearchScreen
 import com.laplacereader.android.ui.settings.SettingsPane
 import com.laplacereader.android.ui.settings.SettingsScreen
+import com.laplacereader.android.ui.settings.SettingsUiPrefs
+import com.laplacereader.android.ui.settings.SyncConflictDialog
 import com.laplacereader.android.ui.statistics.StatisticsScreen
 import com.laplacereader.core.model.BookLocation
 import com.laplacereader.core.model.ReadTheme
+import com.laplacereader.core.model.SyncConflictChoice
 import com.laplacereader.core.model.SyncDirection
+import com.laplacereader.core.model.SyncStatus
 import com.laplacereader.core.model.SyncTrigger
 import com.laplacereader.services.ai.tools.AIActiveReadingSnapshot
 import com.laplacereader.services.importexport.BookImportError
+import com.laplacereader.services.sync.SyncConflictInfo
+import com.laplacereader.services.sync.SyncCoordinator
+import com.laplacereader.services.sync.SyncError
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
 
 /**
  * Top-level destinations in LaPlace Reader Android.
@@ -121,6 +138,24 @@ private data class ReaderAIOverlayRequest(
     val prefillPrompt: String?
 )
 
+private const val AUTO_SYNC_DEBOUNCE_MS = 3_000L
+
+internal object SyncNetworkGuard {
+    fun isOnWifi(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val activeNetwork = cm.activeNetwork ?: return false
+        val capabilities = cm.getNetworkCapabilities(activeNetwork) ?: return false
+        return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    }
+
+    fun isAutomaticSyncAllowed(context: Context, trigger: SyncTrigger): Boolean {
+        if (trigger == SyncTrigger.MANUAL) return true
+        if (!SettingsUiPrefs.isSyncWifiOnly(context)) return true
+        return isOnWifi(context)
+    }
+}
+
 /**
  * Root adaptive application shell combining:
  * - Phone bottom [NavigationBar] (`< 720dp`, max 5 clean tabs with filled/outlined icons & tonal container)
@@ -147,6 +182,9 @@ fun AppNavigation(
     val readingSettings by container.preferences.reading.collectAsState()
     val translationSettings by container.preferences.translation.collectAsState()
     val syncSettings by container.preferences.sync.collectAsState()
+    val pendingAutoConflict by container.pendingAutomaticSyncConflict.collectAsState()
+    val syncStatus by container.syncCoordinator.status.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val books by container.bookRepository.observeAll(includeDeleted = false).collectAsState(initial = emptyList())
     val themes by container.readThemeRepository.observeAll().collectAsState(initial = ReadTheme.defaultThemes)
@@ -159,6 +197,7 @@ fun AppNavigation(
     var latestReadingSnapshot by remember { mutableStateOf<AIActiveReadingSnapshot?>(null) }
     var aiTabPrefillPrompt by remember { mutableStateOf<String?>(null) }
     var shareExcerptPayload by remember { mutableStateOf<ShareExcerptPayload?>(null) }
+    var isResolvingAutoConflict by remember { mutableStateOf(false) }
 
     val readerOpen = activeReaderTarget != null
     LaunchedEffect(readerOpen) {
@@ -168,24 +207,107 @@ fun AppNavigation(
         onDispose { onReaderActiveChanged(false) }
     }
 
-    // Optional launch sync when configured by user
-    LaunchedEffect(Unit) {
-        val cfg = syncSettings
-        if (cfg.syncOnLaunch && cfg.webDAV.enabled && cfg.webDAV.url.isNotBlank()) {
-            runCatching {
-                val outcome = container.syncCoordinator.sync(
-                    config = cfg.webDAV,
-                    direction = SyncDirection.BOTH,
-                    trigger = SyncTrigger.LAUNCH
-                )
-                container.preferences.updateSync { it.copy(lastSyncTime = outcome.completedAtMillis) }
-                if (cfg.showSyncCompletedToast && !outcome.skippedDueToFreshness) {
-                    toast.success("已同步")
-                }
-            }.onFailure { err ->
-                if (err is CancellationException) throw err
-                container.logger.warning("启动自动同步未完成：${err.message}", category = "同步")
+    LaunchedEffect(syncStatus) {
+        if (syncStatus == SyncStatus.COMPLETED || syncStatus == SyncStatus.IDLE) {
+            container.pendingAutomaticSyncConflict.value = null
+        }
+    }
+
+    suspend fun runAutomaticSync(trigger: SyncTrigger) {
+        val cfg = container.preferences.sync.value
+        if (!cfg.webDAV.enabled || cfg.webDAV.url.isBlank()) return
+        if (!SyncNetworkGuard.isAutomaticSyncAllowed(context, trigger)) {
+            container.logger.debug("当前非 Wi-Fi 网络，已跳过${trigger.displayName}自动同步", category = "同步")
+            return
+        }
+        try {
+            val outcome = container.syncCoordinator.sync(
+                config = cfg.webDAV,
+                direction = SyncDirection.BOTH,
+                trigger = trigger
+            )
+            container.pendingAutomaticSyncConflict.value = null
+            if (outcome.directionExecuted == SyncDirection.DOWNLOAD ||
+                outcome.downloadedFiles > 0 ||
+                outcome.mergedFromRemote
+            ) {
+                BookCoverImageCache.clear()
+                container.databaseHelper.notifyChanged()
             }
+            if (trigger != SyncTrigger.BACKGROUND &&
+                cfg.showSyncCompletedToast &&
+                !outcome.skippedDueToFreshness
+            ) {
+                toast.success("已同步")
+            }
+        } catch (conflict: SyncError.ConflictRequiresDecision) {
+            container.pendingAutomaticSyncConflict.value = SyncConflictInfo(
+                localModifiedMillis = conflict.localModifiedMillis,
+                remoteModifiedMillis = conflict.remoteModifiedMillis
+            )
+            container.logger.warning("${trigger.displayName}同步检测到冲突，已弹出决策提示", category = "同步")
+        } catch (_: SyncError.AlreadySyncing) {
+            // Ignore overlapping trigger cleanly
+        } catch (_: SyncError.EmptyLocalLibraryUploadRejected) {
+            container.logger.debug("${trigger.displayName}同步跳过：本地与云端书库均为空", category = "同步")
+        } catch (notFound: SyncError.RemoteDatabaseNotFound) {
+            container.logger.warning("${trigger.displayName}同步跳过：${notFound.message}", category = "同步")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            container.logger.warning("${trigger.displayName}自动同步未完成：${err.message}", category = "同步")
+        }
+    }
+
+    // 1. Launch sync when enabled by user
+    LaunchedEffect(container) {
+        val cfg = container.preferences.sync.value
+        if (cfg.syncOnLaunch && cfg.webDAV.enabled && cfg.webDAV.url.isNotBlank()) {
+            runAutomaticSync(SyncTrigger.LAUNCH)
+        }
+    }
+
+    // 2. Debounced (3s) automatic safe BOTH sync triggered ONLY on real user business DB writes
+    LaunchedEffect(container) {
+        container.databaseHelper.userMutationVersion
+            .drop(1)
+            .collectLatest {
+                delay(AUTO_SYNC_DEBOUNCE_MS)
+                val cfg = container.preferences.sync.value
+                if (!cfg.autoSync || !cfg.webDAV.enabled || cfg.webDAV.url.isBlank()) {
+                    return@collectLatest
+                }
+                val currentServerKey = SyncCoordinator.buildServerKey(cfg.webDAV)
+                val hasUnsyncedLocal = cfg.lastSyncedServerKey != currentServerKey ||
+                    cfg.localDataRevision > cfg.lastSyncedLocalRevision
+                if (!hasUnsyncedLocal) return@collectLatest
+                runAutomaticSync(SyncTrigger.AUTO)
+            }
+    }
+
+    // 3. Background sync on ON_STOP when enabled and local has unsynced changes
+    DisposableEffect(lifecycleOwner, container) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                val cfg = container.preferences.sync.value
+                val currentServerKey = SyncCoordinator.buildServerKey(cfg.webDAV)
+                val hasUnsyncedLocal = cfg.localDataRevision > cfg.lastSyncedLocalRevision ||
+                    (cfg.lastSyncedServerKey != currentServerKey && cfg.localDataRevision > 0L)
+                if (cfg.syncOnBackground &&
+                    cfg.webDAV.enabled &&
+                    cfg.webDAV.url.isNotBlank() &&
+                    hasUnsyncedLocal &&
+                    SyncNetworkGuard.isAutomaticSyncAllowed(context, SyncTrigger.BACKGROUND)
+                ) {
+                    container.applicationScope.launch {
+                        runAutomaticSync(SyncTrigger.BACKGROUND)
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -304,6 +426,8 @@ fun AppNavigation(
                 storagePaths = container.storage,
                 delegates = readerDelegates,
                 volumeKeyEvents = volumeKeyEvents,
+                syncCoordinator = container.syncCoordinator,
+                webDAVConfig = syncSettings.webDAV,
                 onBack = {
                     readerAIOverlay = null
                     activeReaderTarget = null
@@ -634,6 +758,49 @@ fun AppNavigation(
                 initialTemplate = readingSettings.excerptShareTemplate,
                 initialColorIndex = readingSettings.excerptShareColorIndex,
                 onDismiss = { shareExcerptPayload = null }
+            )
+        }
+
+        // Global sync conflict resolution dialog for launch / auto / background sync triggers
+        val activeAutoConflict = pendingAutoConflict
+        if (activeAutoConflict != null) {
+            SyncConflictDialog(
+                localModifiedMillis = activeAutoConflict.localModifiedMillis,
+                remoteModifiedMillis = activeAutoConflict.remoteModifiedMillis,
+                isResolving = isResolvingAutoConflict,
+                onChoice = { choice ->
+                    scope.launch {
+                        isResolvingAutoConflict = true
+                        try {
+                            val webdav = container.preferences.sync.value.webDAV
+                            val outcome = container.syncCoordinator.resolveConflict(
+                                choice = choice,
+                                config = webdav
+                            )
+                            container.pendingAutomaticSyncConflict.value = null
+                            if (choice != SyncConflictChoice.CANCEL) {
+                                if (outcome.directionExecuted == SyncDirection.DOWNLOAD ||
+                                    outcome.downloadedFiles > 0 ||
+                                    outcome.mergedFromRemote ||
+                                    choice == SyncConflictChoice.USE_REMOTE ||
+                                    choice == SyncConflictChoice.MERGE_BOTH
+                                ) {
+                                    BookCoverImageCache.clear()
+                                    container.databaseHelper.notifyChanged()
+                                }
+                                toast.success(if (choice == SyncConflictChoice.MERGE_BOTH) "已合并同步" else "同步完成")
+                            } else {
+                                toast.info("已取消同步")
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            toast.error(t.message ?: "处理同步冲突失败")
+                        } finally {
+                            isResolvingAutoConflict = false
+                        }
+                    }
+                }
             )
         }
 

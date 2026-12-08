@@ -12,17 +12,31 @@ public final class LaPlaceAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
-        MainActor.assumeIsolated {
-            AppState.shared.ttsCoordinator.stop()
+        let (database, syncCoordinator, webDAVConfig, shouldBackgroundSync) = MainActor.assumeIsolated {
+            let state = AppState.shared
+            state.ttsCoordinator.stop()
+            let shouldSync = state.syncPrefs.webDAV.enabled
+                && state.syncPrefs.syncOnBackground
+                && state.hasUnsyncedLocalChanges
+                && !state.syncPrefs.webDAV.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !state.syncSnapshot.isSyncing
+            return (state.database, state.syncCoordinator, state.syncPrefs.webDAV, shouldSync)
         }
-        let database = MainActor.assumeIsolated { AppState.shared.database }
         let semaphore = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
+            if shouldBackgroundSync {
+                _ = try? await syncCoordinator.sync(
+                    config: webDAVConfig,
+                    direction: .both,
+                    trigger: .background
+                )
+            }
             _ = try? await database.checkpointWAL()
             await database.close()
             semaphore.signal()
         }
-        _ = semaphore.wait(timeout: .now() + 2.0)
+        let timeoutSeconds: TimeInterval = shouldBackgroundSync ? 4.0 : 2.0
+        _ = semaphore.wait(timeout: .now() + timeoutSeconds)
     }
 }
 

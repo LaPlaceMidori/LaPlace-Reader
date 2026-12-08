@@ -39,6 +39,8 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.CheckCircleOutline
+import androidx.compose.material.icons.outlined.CloudDone
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
@@ -119,8 +121,11 @@ import com.laplacereader.core.model.BookGroup
 import com.laplacereader.core.model.BookNote
 import com.laplacereader.core.model.BookTag
 import com.laplacereader.core.model.NoteType
+import com.laplacereader.services.sync.SyncCoordinator
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Full-screen Book Detail overlay faithfully implementing `ui-prototypes-v2/02-book-detail.html`.
@@ -152,10 +157,22 @@ fun BookDetailScreen(
 
     var totalReadingSeconds by remember(book.id) { mutableIntStateOf(0) }
     val dbVersion by container.databaseHelper.changeVersion.collectAsState()
+    val syncSettings by container.preferences.sync.collectAsState()
+    val webdav = syncSettings.webDAV
+    val isWebDavConfigured = webdav.enabled && webdav.url.isNotBlank()
+    var localFileCheckTick by remember(book.id) { mutableIntStateOf(0) }
+    var isBookAvailableLocally by remember(book.id) { mutableStateOf(true) }
+    var isCloudActionBusy by remember(book.id) { mutableStateOf(false) }
+
     LaunchedEffect(book.id, dbVersion) {
         totalReadingSeconds = runCatching {
             container.readingTimeRepository.totalSeconds(book.id)
         }.getOrDefault(0)
+    }
+    LaunchedEffect(book.id, book.filePath, localFileCheckTick, dbVersion) {
+        isBookAvailableLocally = withContext(Dispatchers.IO) {
+            SyncCoordinator.isBookFilePresentLocally(book, container.storage)
+        }
     }
 
     val highlightNotes = remember(bookNotes) { bookNotes.filter { it.type != NoteType.BOOKMARK } }
@@ -638,6 +655,64 @@ fun BookDetailScreen(
                     onExportNotes(bookNotes)
                 }
             )
+            if (isWebDavConfigured) {
+                if (!isBookAvailableLocally) {
+                    LaPlaceSheetActionRow(
+                        icon = Icons.Outlined.CloudDownload,
+                        label = if (isCloudActionBusy) "正在下载…" else "下载到本地",
+                        onClick = {
+                            if (isCloudActionBusy) return@LaPlaceSheetActionRow
+                            showMoreSheet = false
+                            toast.info("正在从云端下载《${book.title.ifBlank { "书籍" }}》…")
+                            scope.launch {
+                                isCloudActionBusy = true
+                                try {
+                                    container.syncCoordinator.downloadBookOnDemand(
+                                        book = book,
+                                        config = webdav
+                                    )
+                                    localFileCheckTick += 1
+                                    toast.success("已下载到本地")
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    toast.error(t.message ?: "下载失败")
+                                } finally {
+                                    isCloudActionBusy = false
+                                }
+                            }
+                        }
+                    )
+                } else {
+                    LaPlaceSheetActionRow(
+                        icon = Icons.Outlined.CloudDone,
+                        label = if (isCloudActionBusy) "正在处理…" else "释放本地空间",
+                        onClick = {
+                            if (isCloudActionBusy) return@LaPlaceSheetActionRow
+                            showMoreSheet = false
+                            toast.info("正在从云端下载《${book.title.ifBlank { "书籍" }}》…")
+                            scope.launch {
+                                isCloudActionBusy = true
+                                try {
+                                    container.syncCoordinator.releaseLocalBook(
+                                        book = book,
+                                        config = webdav,
+                                        verifyCloudCopy = true
+                                    )
+                                    localFileCheckTick += 1
+                                    toast.success("已释放本地空间")
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    toast.error(t.message ?: "释放失败")
+                                } finally {
+                                    isCloudActionBusy = false
+                                }
+                            }
+                        }
+                    )
+                }
+            }
             LaPlaceSheetActionRow(
                 icon = Icons.Outlined.SwapHoriz,
                 label = "替换文件",
@@ -1365,7 +1440,7 @@ private fun shareBookFileOrText(
 ) {
     runCatching {
         val bookFile = book.resolvedFile(storage)
-        val shareIntent = if (bookFile.exists() && bookFile.isFile) {
+        val shareIntent = if (bookFile.exists() && bookFile.isFile && bookFile.length() > 0L) {
             val contentUri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.fileprovider",

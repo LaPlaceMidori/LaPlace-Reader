@@ -27,6 +27,9 @@ public struct SyncAndBackupSettingsPane: View {
         if snap.isSyncing {
             return SettingsStatusPill(text: "同步中…", kind: .info, systemImage: "arrow.triangle.2.circlepath")
         }
+        if snap.phase == .conflict {
+            return SettingsStatusPill(text: "同步冲突", kind: .warning, systemImage: "exclamationmark.triangle.fill")
+        }
         if snap.errorMessage != nil {
             return SettingsStatusPill(text: "同步出错", kind: .failure, systemImage: "exclamationmark.triangle.fill")
         }
@@ -37,7 +40,7 @@ public struct SyncAndBackupSettingsPane: View {
     }
 
     private var lastSyncText: String {
-        guard let date = appState.syncSnapshot.lastSyncTime else { return "尚未同步" }
+        guard let date = appState.syncSnapshot.lastSyncTime ?? appState.syncPrefs.lastSyncDate else { return "尚未同步" }
         return date.formatted(date: .abbreviated, time: .shortened)
     }
 
@@ -68,6 +71,11 @@ public struct SyncAndBackupSettingsPane: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                if appState.syncSnapshot.phase == .failed,
+                   let syncErr = appState.syncSnapshot.errorMessage,
+                   !syncErr.isEmpty {
+                    SettingsResultCard(state: .failure(syncErr))
+                }
             } header: {
                 Text("云同步")
             }
@@ -88,7 +96,15 @@ public struct SyncAndBackupSettingsPane: View {
                 TextField("远端目录名", text: Binding(
                     get: { appState.syncPrefs.webDAV.remoteBasePath },
                     set: { appState.syncPrefs.webDAV.remoteBasePath = $0 }
-                ), prompt: Text("anx"))
+                ), prompt: Text("anx（留空直接使用服务器地址）"))
+
+                if !webDAVURLEmpty {
+                    Text("实际同步地址：\(appState.syncPrefs.webDAV.resolvedDatabaseURLString)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 if let status = testStatusMessage {
                     SettingsResultCard(state: testSucceeded ? .success(status) : .failure(status))
@@ -109,12 +125,46 @@ public struct SyncAndBackupSettingsPane: View {
                         .disabled(isTestingWebDAV || webDAVURLEmpty)
 
                         Button {
-                            Task { await appState.triggerSync(direction: .both, trigger: .manual) }
+                            Task {
+                                await appState.triggerSync(
+                                    direction: .both,
+                                    trigger: .manual,
+                                    passwordOverride: webdavPassword.isEmpty ? nil : webdavPassword
+                                )
+                            }
                         } label: {
                             Label("立即同步", systemImage: "arrow.triangle.2.circlepath")
                         }
                         .buttonStyle(.dsPrimary(compact: true))
-                        .disabled(appState.syncSnapshot.isSyncing)
+                        .disabled(appState.syncSnapshot.isSyncing || webDAVURLEmpty)
+
+                        Button {
+                            Task {
+                                await appState.triggerSync(
+                                    direction: .upload,
+                                    trigger: .manual,
+                                    passwordOverride: webdavPassword.isEmpty ? nil : webdavPassword
+                                )
+                            }
+                        } label: {
+                            Label("仅上传", systemImage: "icloud.and.arrow.up")
+                        }
+                        .buttonStyle(.dsSecondary(compact: true))
+                        .disabled(appState.syncSnapshot.isSyncing || webDAVURLEmpty)
+
+                        Button {
+                            Task {
+                                await appState.triggerSync(
+                                    direction: .download,
+                                    trigger: .manual,
+                                    passwordOverride: webdavPassword.isEmpty ? nil : webdavPassword
+                                )
+                            }
+                        } label: {
+                            Label("仅下载", systemImage: "icloud.and.arrow.down")
+                        }
+                        .buttonStyle(.dsSecondary(compact: true))
+                        .disabled(appState.syncSnapshot.isSyncing || webDAVURLEmpty)
                     }
                 } label: { EmptyView() }
             } header: {
@@ -129,6 +179,10 @@ public struct SyncAndBackupSettingsPane: View {
                 Toggle("启动时同步", isOn: Binding(
                     get: { appState.syncPrefs.syncOnLaunch },
                     set: { appState.syncPrefs.syncOnLaunch = $0 }
+                ))
+                Toggle("切出应用时同步", isOn: Binding(
+                    get: { appState.syncPrefs.syncOnBackground },
+                    set: { appState.syncPrefs.syncOnBackground = $0 }
                 ))
                 Toggle("同步完成后提示", isOn: Binding(
                     get: { appState.syncPrefs.showSyncCompletedToast },
@@ -246,12 +300,16 @@ public struct SyncAndBackupSettingsPane: View {
         isTestingWebDAV = true
         defer { isTestingWebDAV = false }
         do {
-            try await appState.syncCoordinator.testConnection(
+            let result = try await appState.syncCoordinator.testConnectionDetailed(
                 config: appState.syncPrefs.webDAV,
                 passwordOverride: webdavPassword
             )
             testSucceeded = true
-            testStatusMessage = "WebDAV 连接成功！"
+            if result.databaseExists {
+                testStatusMessage = "WebDAV 连接成功（已检测到云端书库）"
+            } else {
+                testStatusMessage = "WebDAV 连接成功（该路径尚无云端书库：\(result.resolvedDatabaseURL)）"
+            }
         } catch {
             testSucceeded = false
             testStatusMessage = error.localizedDescription
@@ -286,6 +344,8 @@ public struct SyncAndBackupSettingsPane: View {
     private func restoreDatabaseSnapshot(_ url: URL) async {
         do {
             try await appState.database.atomicReplaceDatabase(with: url, backupDirectory: appState.storage.backupsDirectory)
+            appState.markLocalDataMutated()
+            await appState.bumpCoverCache(for: nil)
             await appState.refreshAll()
             reloadSnapshots()
             appState.showToast("数据库快照已恢复", kind: .success)
@@ -357,8 +417,9 @@ public struct SyncAndBackupSettingsPane: View {
                     dashboard: appState.dashboardPrefs,
                     ai: appState.aiPrefs
                 )
-                await appState.refreshAll()
+                appState.markLocalDataMutated()
                 await appState.bumpCoverCache(for: nil)
+                await appState.refreshAll()
                 appState.showToast(
                     "已从 ZIP 恢复书库（\(res.restoredFilesCount) 个文件）",
                     kind: .success
